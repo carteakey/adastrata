@@ -926,6 +926,27 @@ if(STRATA_BUILD_HY4)
   endif()
 endif()
 
+# ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (CUDA + AVX2) ----
+# Vendored from the NemoChonk work branch (upstream Strata feat/nemochonk-nano-95b + our Ada patches).
+# It is a self-contained target: it consumes include/strata/{quant,kernels,spec} and third_party/stb,
+# and it is OFF by default so the strata / strata-poly builds are unchanged.
+option(STRATA_BUILD_NEMOCHONK "Build strata-nemochonk: Mistral 5 NemoChonk native CUDA+AVX2 engine" OFF)
+if(STRATA_BUILD_NEMOCHONK AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/CMakeLists.txt")
+  # The vendored engine links two SK-codec TUs from the upstream Strata quant generation
+  # (src/quant/sk_codecs_base.cpp, src/quant/x86/sk_codecs_avx2.cpp).  This tree carries the
+  # PolyStrata quant layer instead, so the target is skipped with a stated reason rather than
+  # failing the configure; see src/nemochonk/README.md for the standalone build and the gap.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/quant/sk_codecs_base.cpp")
+    add_subdirectory(src/nemochonk nemochonk)
+    message(STATUS "strata-nemochonk: ON")
+  else()
+    message(STATUS "strata-nemochonk: vendored sources present but not buildable in this tree "
+                   "(SK codec TUs are upstream-Strata generation; see src/nemochonk/README.md)")
+  endif()
+elseif(STRATA_BUILD_NEMOCHONK)
+  message(STATUS "strata-nemochonk: requested but skipped (needs STRATA_ENABLE_CUDA and src/nemochonk)")
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")
