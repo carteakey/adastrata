@@ -2758,14 +2758,17 @@ void Engine::setup_experts() {
             const size_t nb = (size_t)32 << 20;
             if (acfg.cpu_off_link_gbs > 0 && cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
                 double best_gbs = 0.0;
-                for (int rep = 0; rep < 4; ++rep) {
+                // An idle card sits at PCIe Gen1 and steps up through Gen2 (6.7 GB/s on x16) before it reaches full speed; a 4 x 15 ms retry
+                // can end on a step. Below the CPU/GPU cutoff keep the link busy until it is reached, at most 1.5 s (a truly slow link pays that once).
+                const double probe_t0 = now_s();
+                for (int rep = 0; rep < 4 || (best_gbs < acfg.cpu_off_link_gbs && now_s() - probe_t0 < 1.5); ++rep) {
                     cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
                     const double tb = now_s();
                     cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
                     cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
                     const double cur = (2.0 * (double)nb) / std::max(1e-6, now_s() - tb) / 1e9;
                     if (cur > best_gbs) best_gbs = cur;
-                    if (rep >= 1 && best_gbs >= 10.0) break;
+                    if (rep >= 1 && best_gbs >= acfg.cpu_off_link_gbs) break;
                     if (cur < 10.0 && rep < 3) std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
                 link_gbs = best_gbs;
