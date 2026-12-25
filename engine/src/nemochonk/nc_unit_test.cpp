@@ -901,7 +901,8 @@ static bool test_kquant_cpu_avx2_iq_parity() {
     }
     std::mt19937 rng(20261220);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    const NcQuantType qts[4] = {NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ3_XXS, NcQuantType::MXFP4_BLK};
+    const NcQuantType qts[6] = {NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ3_XXS, NcQuantType::MXFP4_BLK,
+                                NcQuantType::IQ2_S, NcQuantType::IQ3_S};
     bool ok = true;
     for (NcQuantType qt : qts) {
         double worst = 0.0;
@@ -1167,6 +1168,11 @@ static bool test_kquant_grouped_tc_large() {
     const std::pair<NcQuantType, NcQuantType> pairs[] = {
         {NcQuantType::MXFP4_BLK, NcQuantType::IQ2_XS}, {NcQuantType::IQ3_XXS, NcQuantType::IQ2_XXS},
         {NcQuantType::IQ4_XS, NcQuantType::Q8_0}, {NcQuantType::IQ4_NL, NcQuantType::IQ3_XXS},
+        // every (up, down) pair of the GSQ-RCO IQ3_S file
+        {NcQuantType::IQ3_S, NcQuantType::IQ3_XXS}, {NcQuantType::IQ3_S, NcQuantType::IQ2_S},
+        {NcQuantType::IQ3_S, NcQuantType::IQ3_S}, {NcQuantType::IQ3_XXS, NcQuantType::IQ3_XXS},
+        {NcQuantType::IQ3_XXS, NcQuantType::IQ2_S}, {NcQuantType::IQ2_XXS, NcQuantType::IQ2_S},
+        {NcQuantType::IQ3_XXS, NcQuantType::IQ3_S},
     };
     bool ok = true;
     for (const auto& pr : pairs) {

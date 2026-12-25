@@ -527,6 +527,15 @@ inline __m256i iq_signs4_avx2(const uint64_t* st, uint32_t i0, uint32_t i1, uint
     return _mm256_setr_epi64x((long long)st[i0], (long long)st[i1], (long long)st[i2], (long long)st[i3]);
 }
 
+// 32 explicit sign bits (IQ2_S / IQ3_S) -> 32 bytes of +-1.
+inline __m256i iq_signs32_avx2(uint32_t bits) noexcept {
+    const __m256i shuf = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                          2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bit = _mm256_set1_epi64x((long long)0x8040201008040201ULL);
+    const __m256i s = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)bits), shuf), bit);
+    return _mm256_or_si256(_mm256_cmpeq_epi8(s, bit), _mm256_set1_epi8(1));
+}
+
 inline __m256i iq_dot_lanes_avx2(__m256i mag, __m256i sgn, const int8_t* aq) noexcept {
     const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq));
     const __m256i p16 = _mm256_maddubs_epi16(mag, _mm256_sign_epi8(a, sgn));
@@ -632,6 +641,40 @@ void nc_iq3xxs_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* c
         const uint32_t aux1 = rd_u32_avx2(p + 66 + b * 4);
         sgn = iq_signs4_avx2(st, aux1 & 127u, (aux1 >> 7) & 127u, (aux1 >> 14) & 127u, (aux1 >> 21) & 127u);
         sc = _mm256_set1_ps(fp16_u16_to_f32_avx2(rd_u16_avx2(p)) * (0.5f + (float)(aux1 >> 28)) * 0.5f);
+    };
+    iq_sb_accumulate_avx2(decode, K >> 8, act_ptrs, cnt, out_m);
+}
+
+void nc_iq2s_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                     int cnt, int K, float* out_m) noexcept {
+    auto decode = [row](int sb, int b, __m256i& mag, __m256i& sgn, __m256& sc) {
+        const uint8_t* p = row + (size_t)sb * 82u;
+        const uint8_t* q = p + 2 + b * 4;
+        const uint32_t h = p[66 + b];
+        mag = _mm256_setr_epi64x((long long)iq::iq2s_grid[q[0] | ((h & 3u) << 8)],
+                                 (long long)iq::iq2s_grid[q[1] | (((h >> 2) & 3u) << 8)],
+                                 (long long)iq::iq2s_grid[q[2] | (((h >> 4) & 3u) << 8)],
+                                 (long long)iq::iq2s_grid[q[3] | (((h >> 6) & 3u) << 8)]);
+        sgn = iq_signs32_avx2(rd_u32_avx2(p + 34 + b * 4));
+        const float d = fp16_u16_to_f32_avx2(rd_u16_avx2(p)) * 0.25f;
+        const uint8_t s = p[74 + b];
+        const float lo = d * (0.5f + (float)(s & 0xFu)), hi = d * (0.5f + (float)(s >> 4));
+        sc = _mm256_setr_ps(lo, lo, lo, lo, hi, hi, hi, hi);
+    };
+    iq_sb_accumulate_avx2(decode, K >> 8, act_ptrs, cnt, out_m);
+}
+
+void nc_iq3s_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                     int cnt, int K, float* out_m) noexcept {
+    auto decode = [row](int sb, int b, __m256i& mag, __m256i& sgn, __m256& sc) {
+        const uint8_t* p = row + (size_t)sb * 110u;
+        const uint8_t* q = p + 2 + b * 8;
+        const uint32_t h = p[66 + b];
+        auto g = [q, h](int i) { return (int)iq::iq3s_grid[q[i] | (((h >> i) & 1u) << 8)]; };
+        mag = _mm256_setr_epi32(g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
+        sgn = iq_signs32_avx2(rd_u32_avx2(p + 74 + b * 4));
+        const uint32_t s = ((uint32_t)p[106 + (b >> 1)] >> (4 * (b & 1))) & 15u;
+        sc = _mm256_set1_ps(fp16_u16_to_f32_avx2(rd_u16_avx2(p)) * (1.0f + 2.0f * (float)s));
     };
     iq_sb_accumulate_avx2(decode, K >> 8, act_ptrs, cnt, out_m);
 }

@@ -2591,7 +2591,7 @@ constexpr int KQTC_BM = 64, KQTC_BN = 64, KQTC_KT = 128, KQTC_LD = KQTC_KT + 16;
 __host__ __device__ constexpr bool kq_tc_type(NcQuantType qt) {
     return qt == NcQuantType::MXFP4_BLK || qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS ||
            qt == NcQuantType::IQ3_XXS || qt == NcQuantType::IQ4_NL || qt == NcQuantType::IQ4_XS ||
-           qt == NcQuantType::Q8_0;
+           qt == NcQuantType::Q8_0 || qt == NcQuantType::IQ2_S || qt == NcQuantType::IQ3_S;
 }
 
 // 8 bits -> 8 bytes of 0xFF (bit set) / 0x00, low 4 bits in .x, high 4 in .y
@@ -2690,6 +2690,34 @@ __device__ __forceinline__ void kqtc_decode32(const uint8_t* __restrict__ row, i
             const uint2 m = kqtc_sign_bytes(iq::c_ksigns_iq2xs[q16 >> 9]);
             out[2 * l]     = kqtc_apply_sign((uint32_t)g, m.x);
             out[2 * l + 1] = kqtc_apply_sign((uint32_t)(g >> 32), m.y);
+        }
+    } else if constexpr (QT == NcQuantType::IQ2_S) {
+        const int sb = blk >> 3, ib = blk & 7;
+        const uint8_t* p = row + (size_t)sb * 82u;
+        const float d = ld_f16_f32(p) * 0.25f;
+        const uint8_t sc = p[74 + ib];
+        const uint32_t qh = p[66 + ib];
+        s_lo = d * (0.5f + (float)(sc & 15u));
+        s_hi = d * (0.5f + (float)(sc >> 4));
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq::c_iq2s_grid[(uint32_t)p[2 + ib * 4 + l] | (((qh >> (2 * l)) & 3u) << 8)];
+            const uint2 m = kqtc_sign_bytes(p[34 + ib * 4 + l]);
+            out[2 * l]     = kqtc_apply_sign((uint32_t)g, m.x);
+            out[2 * l + 1] = kqtc_apply_sign((uint32_t)(g >> 32), m.y);
+        }
+    } else if constexpr (QT == NcQuantType::IQ3_S) {
+        const int sb = blk >> 3, ib = blk & 7;
+        const uint8_t* p = row + (size_t)sb * 110u;
+        const uint8_t* q = p + 2 + ib * 8;
+        const uint32_t qh = p[66 + ib];
+        const uint32_t sc = ((uint32_t)p[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15u;
+        s_lo = s_hi = ld_f16_f32(p) * (1.0f + 2.0f * (float)sc);
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 m = kqtc_sign_bytes(p[74 + ib * 4 + l]);
+            out[2 * l]     = kqtc_apply_sign(iq::c_iq3s_grid[(uint32_t)q[2 * l] | (((qh >> (2 * l)) & 1u) << 8)], m.x);
+            out[2 * l + 1] = kqtc_apply_sign(iq::c_iq3s_grid[(uint32_t)q[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8)], m.y);
         }
     } else {  // IQ3_XXS
         const int sb = blk >> 3, ib = blk & 7;
@@ -2904,6 +2932,8 @@ bool nc_kquant_grouped_tc_supported(NcQuantType w1_qt, NcQuantType w2_qt, int la
         case NcQuantType::IQ4_NL: KERNEL<NcQuantType::IQ4_NL><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
         case NcQuantType::IQ4_XS: KERNEL<NcQuantType::IQ4_XS><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
         case NcQuantType::Q8_0: KERNEL<NcQuantType::Q8_0><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        case NcQuantType::IQ2_S: KERNEL<NcQuantType::IQ2_S><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        case NcQuantType::IQ3_S: KERNEL<NcQuantType::IQ3_S><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
         default: break; \
     }
 

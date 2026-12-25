@@ -1033,6 +1033,8 @@ void nc_kquant_row_multi_tok_cpu_isa(int isa, NcQuantType qt, const uint8_t* row
             case NcQuantType::IQ2_XXS: nc_iq2xxs_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::IQ2_XS:  nc_iq2xs_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::IQ3_XXS: nc_iq3xxs_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::IQ2_S:   nc_iq2s_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::IQ3_S:   nc_iq3s_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::MXFP4_BLK: nc_mxfp4blk_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             default: break;
         }
