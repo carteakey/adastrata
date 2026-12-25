@@ -270,6 +270,11 @@ public:
 
     bool load(const NcEngineOpts& opts, std::string& err);
     void unload();
+    // Flush the accumulated NCEPROF1 hit histogram (see NC_EPROF_SAVE in nc_engine.cu). Safe to call
+    // repeatedly: the per-layer counters are zeroed after each flush. Also called from unload().
+    void flush_expert_profile();
+    // Count one served request and flush when NC_EPROF_SAVE_EVERY has been reached (0 = never).
+    void autosave_expert_profile();
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();

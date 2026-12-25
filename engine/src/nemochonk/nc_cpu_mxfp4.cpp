@@ -4,14 +4,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__linux__)
+#include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstdio>
 #include <set>
 #include <string>
 #endif
@@ -164,13 +166,36 @@ static float mxfp4_dot_f32_scalar(const uint8_t* packed_row, const uint8_t* scal
     return total;
 }
 
+// Raw GGUF MXFP4 row: 17 bytes per 32 weights - byte 0 the UE8M0 scale, then low nibble j = weight j and
+// high nibble j = weight j + 16.  This is the scalar reference for NC_RAW_MMAP_EXPERTS on a CPU without
+// AVX2 (the engine refuses to start raw mode there, so it is the safety net, not the serving path).
+static float mxfp4_dot_f32_raw_scalar(const uint8_t* row, const float* x, int K) noexcept {
+    const int n_blocks = K >> 5;
+    float total = 0.0f;
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row + (size_t)b * 17u;
+        const float sc = e8m0_to_f32(blk[0]);
+        if (sc == 0.0f) continue;
+        float bacc = 0.0f;
+        const float* xb = x + (b << 5);
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t byte = blk[1 + j];
+            bacc += kE2M1Lut[byte & 0x0F] * xb[j] + kE2M1Lut[byte >> 4] * xb[j + 16];
+        }
+        total += bacc * sc;
+    }
+    return total;
+}
+
 float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
                          const float* x, int K) noexcept {
 #if defined(NC_HAVE_AVX2_TU)
     if (nc_cpu_has_avx2()) {
+        // scale_row == nullptr means a raw GGUF row; the AVX2 impl handles both layouts itself.
         return nc_mxfp4_dot_f32_avx2_impl(packed_row, scale_row, x, K);
     }
 #endif
+    if (scale_row == nullptr) return mxfp4_dot_f32_raw_scalar(packed_row, x, K);   // raw GGUF row
 #if defined(__aarch64__) || defined(_M_ARM64)
     return mxfp4_dot_f32_neon(packed_row, scale_row, x, K);
 #else
@@ -191,9 +216,11 @@ static inline void mxfp4_gemv_4rows(
 #else
     (void)use_avx2;
 #endif
+    // scale_base == nullptr (raw GGUF rows) must not be offset: the scale rides inside each row.
     for (int r = 0; r < 4; ++r) {
         out4[r] = mxfp4_dot_f32_avx2(packed_base + (size_t)r * packed_stride,
-                                     scale_base + (size_t)r * scale_stride, x, K);
+                                     scale_base != nullptr ? (scale_base + (size_t)r * scale_stride) : nullptr,
+                                     x, K);
     }
 }
 
@@ -900,6 +927,75 @@ int nc_auto_cpu_threads() {
     return std::max(1, hc > 4 ? hc - 2 : hc);   // previous default (non-Linux, or the mask could not be read)
 }
 
+namespace {
+
+// NC_CPU_SPIN_US=<n>: how long a parked worker spins before it sleeps (default unset = the historical
+// 2,000 x pause then yield-until-5 ms ladder). 0 = park immediately. On this box the cold-expert job
+// per MoE layer is ~0.3 ms of AVX2 work (cpupool/poolbench.cpp), so the ladder's fixed costs matter
+// only when the gap between layers grows; a bounded spin keeps short gaps free without burning cores.
+int env_int(const char* name, int fallback) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return fallback;
+    return std::atoi(v);
+}
+
+#if defined(__linux__)
+void pin_current_thread(int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
+// One logical CPU per physical core, SMT cores (P-cores) first: a pool worker that shares a core with
+// the engine thread or another worker loses more to contention than migration costs.
+std::vector<int> one_cpu_per_core(const std::vector<int>& cpus) {
+    struct Core { int cpu; int siblings; };
+    std::vector<Core> cores;
+    std::vector<int> owner;
+    for (int cpu : cpus) {
+        int core_id = -1;
+        {
+            char path[96];
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", cpu);
+            std::FILE* f = std::fopen(path, "r");
+            if (f != nullptr) {
+                if (std::fscanf(f, "%d", &core_id) != 1) core_id = -1;
+                std::fclose(f);
+            }
+        }
+        if (core_id < 0) core_id = cpu;
+        int siblings = 1;
+        {
+            char path[112];
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+            std::FILE* f = std::fopen(path, "r");
+            if (f != nullptr) {
+                int a = 0, b = 0;
+                if (std::fscanf(f, "%d-%d", &a, &b) == 2 && b > a) siblings = b - a + 1;
+                std::fclose(f);
+            }
+        }
+        bool seen = false;
+        for (size_t i = 0; i < owner.size(); ++i) {
+            if (owner[i] == core_id) { seen = true; break; }
+        }
+        if (seen) continue;
+        owner.push_back(core_id);
+        cores.push_back({cpu, siblings});
+    }
+    std::stable_sort(cores.begin(), cores.end(),
+                     [](const Core& a, const Core& b) { return a.siblings > b.siblings; });
+    std::vector<int> out;
+    out.reserve(cores.size());
+    for (const Core& c : cores) out.push_back(c.cpu);
+    return out;
+}
+#endif
+
+}  // namespace
+
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
@@ -907,11 +1003,33 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     } else {
         num_threads_ = std::max(1, num_threads);
     }
+    spin_us_ = env_int("NC_CPU_SPIN_US", -1);
+    pin_ = env_int("NC_CPU_PIN", 0);
+    probe_ = env_int("NC_CPU_PROBE", 0) != 0;
+    std::vector<int> pin_cpus;
+#if defined(__linux__)
+    if (pin_) pin_cpus = one_cpu_per_core(affinity_cpus());
+#endif
     workers_.reserve(static_cast<size_t>(num_threads_ - 1));
     for (int t = 1; t < num_threads_; ++t) {
-        workers_.emplace_back([this, t]() { worker_loop(t); });
+        int cpu_id = -1;
+        if (!pin_cpus.empty()) {
+            const size_t n = pin_cpus.size();
+            const size_t slot = (size_t)(t - 1) % n;
+            cpu_id = pin_cpus[(slot + 1) % n];
+        }
+        workers_.emplace_back([this, t, cpu_id]() {
+            // pin_cpus is ordered P-cores first; slot 0 stays free for the engine/caller thread,
+            // so workers take slots 1.. and wrap. Only the worker's own affinity changes here.
+            if (cpu_id >= 0) pin_current_thread(cpu_id);
+            worker_loop(t);
+        });
     }
-    async_thread_ = std::thread([this]() { async_loop(); });
+    const int async_cpu = pin_cpus.empty() ? -1 : pin_cpus[0];
+    async_thread_ = std::thread([this, async_cpu]() {
+        if (async_cpu >= 0) pin_current_thread(async_cpu);
+        async_loop();
+    });
 }
 
 CpuMxfp4Pool::~CpuMxfp4Pool() {
@@ -937,10 +1055,24 @@ void CpuMxfp4Pool::async_loop() {
         uint64_t cur = async_epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
             bool woke = false;
-            for (int spin = 0; spin < 2000; ++spin) {
-                cur = async_epoch_.load(std::memory_order_acquire);
-                if (cur != seen) { woke = true; break; }
-                cpu_relax();
+            if (spin_us_ >= 0) {
+                const auto spin_start = std::chrono::steady_clock::now();
+                const auto budget = std::chrono::microseconds(spin_us_);
+                for (;;) {
+                    for (int spin = 0; spin < 256; ++spin) {
+                        cur = async_epoch_.load(std::memory_order_acquire);
+                        if (cur != seen) { woke = true; break; }
+                        cpu_relax();
+                    }
+                    if (woke || spin_us_ == 0) break;
+                    if (std::chrono::steady_clock::now() - spin_start >= budget) break;
+                }
+            } else {
+                for (int spin = 0; spin < 2000; ++spin) {
+                    cur = async_epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) { woke = true; break; }
+                    cpu_relax();
+                }
             }
             if (!woke && !stop_.load(std::memory_order_acquire)) {
                 const auto yield_start = std::chrono::steady_clock::now();
@@ -1009,16 +1141,40 @@ void CpuMxfp4Pool::wait_groups_async() {
     }
 }
 
+CpuPoolProbe CpuMxfp4Pool::take_probe() const {
+    CpuPoolProbe out;
+    const uint64_t d = probe_dispatch_ns_.load(std::memory_order_relaxed);
+    const uint64_t f = probe_first_ns_.load(std::memory_order_relaxed);
+    if (d == 0 || f < d) return out;
+    out.valid = true;
+    out.first_arrive_us = static_cast<double>(f - d) / 1000.0;
+    return out;
+}
+
 void CpuMxfp4Pool::worker_loop(int tid) {
     uint64_t seen = 0;
     while (true) {
         uint64_t cur = epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
             bool woke = false;
-            for (int spin = 0; spin < 2000; ++spin) {
-                cur = epoch_.load(std::memory_order_acquire);
-                if (cur != seen) { woke = true; break; }
-                cpu_relax();
+            if (spin_us_ >= 0) {
+                const auto spin_start = std::chrono::steady_clock::now();
+                const auto budget = std::chrono::microseconds(spin_us_);
+                for (;;) {
+                    for (int spin = 0; spin < 256; ++spin) {
+                        cur = epoch_.load(std::memory_order_acquire);
+                        if (cur != seen) { woke = true; break; }
+                        cpu_relax();
+                    }
+                    if (woke || spin_us_ == 0) break;
+                    if (std::chrono::steady_clock::now() - spin_start >= budget) break;
+                }
+            } else {
+                for (int spin = 0; spin < 2000; ++spin) {
+                    cur = epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) { woke = true; break; }
+                    cpu_relax();
+                }
             }
             if (!woke && !stop_.load(std::memory_order_acquire)) {
                 const auto yield_start = std::chrono::steady_clock::now();
@@ -1048,6 +1204,12 @@ void CpuMxfp4Pool::worker_loop(int tid) {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
+        if (probe_ && probe_first_ns_.load(std::memory_order_relaxed) == 0) {
+            probe_first_ns_.store(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count()),
+                std::memory_order_relaxed);
+        }
         run_single_range(tid);
         done_count_.fetch_add(1, std::memory_order_release);
     }
@@ -1062,6 +1224,10 @@ void CpuMxfp4Pool::run_single_range(int tid) {
     const size_t w1_sstride = static_cast<size_t>(H >> 5);
     const size_t w2_pstride = static_cast<size_t>(I >> 1);
     const size_t w2_sstride = static_cast<size_t>(I >> 5);
+    // NC_RAW_MMAP_EXPERTS=1: a null scale plane means the rows are raw GGUF (17 B per 32 weights, the UE8M0
+    // scale in byte 0 of each block), so the row stride is 17 K/32 and there is no scale plane to index.
+    const size_t w1_raw_pstride = static_cast<size_t>(H >> 5) * 17u;
+    const size_t w2_raw_pstride = static_cast<size_t>(I >> 5) * 17u;
     const size_t q8_per_H = static_cast<size_t>(H >> 6);
     const size_t q8_per_I = static_cast<size_t>(I >> 6);
 
@@ -1085,13 +1251,16 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 if (cnt == 1) {
                     const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
                     float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                    const bool raw_w1 = (grp.w1_scale == nullptr);
+                    const size_t w1p = raw_w1 ? w1_raw_pstride : w1_pstride;
+                    const size_t w1s = raw_w1 ? 0u : w1_sstride;
                     int r = r0;
                     for (; r + 3 < r1; r += 4) {
                         float o4[4];
                         mxfp4_gemv_4rows(
                             use_avx2_,
-                            grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
-                            grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
+                            grp.w1_packed + static_cast<size_t>(r) * w1p, w1p,
+                            raw_w1 ? nullptr : (grp.w1_scale + static_cast<size_t>(r) * w1s), w1s,
                             x, H, o4);
                         dst[r + 0] = clamped_relu2_scalar(o4[0], cur_clamp_);
                         dst[r + 1] = clamped_relu2_scalar(o4[1], cur_clamp_);
@@ -1100,19 +1269,22 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     }
                     for (; r < r1; ++r) {
                         dst[r] = clamped_relu2_scalar(
-                            mxfp4_dot_f32_avx2(grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
-                                               grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, x, H),
+                            mxfp4_dot_f32_avx2(grp.w1_packed + static_cast<size_t>(r) * w1p,
+                                               raw_w1 ? nullptr : (grp.w1_scale + static_cast<size_t>(r) * w1s),
+                                               x, H),
                             cur_clamp_);
                     }
                 } else {
                     const float* x_ptrs[8];
                     for (int m = 0; m < cnt; ++m) x_ptrs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
                     float om[8];
+                    const bool raw_w1m = (grp.w1_scale == nullptr);
+                    const size_t w1pm = raw_w1m ? w1_raw_pstride : w1_pstride;
                     for (int r = r0; r < r1; ++r) {
                         mxfp4_row_multi_tok(
                             use_avx2_,
-                            grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
-                            grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
+                            grp.w1_packed + static_cast<size_t>(r) * w1pm,
+                            raw_w1m ? nullptr : (grp.w1_scale + static_cast<size_t>(r) * w1_sstride),
                             x_ptrs, cnt, H, om);
                         for (int m = 0; m < cnt; ++m) {
                             inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
@@ -1214,13 +1386,16 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
                     float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
                     const float wt = grp.weight[0];
+                    const bool raw_w2 = (grp.w2_scale == nullptr);
+                    const size_t w2p = raw_w2 ? w2_raw_pstride : w2_pstride;
+                    const size_t w2s = raw_w2 ? 0u : w2_sstride;
                     int r = r0;
                     for (; r + 3 < r1; r += 4) {
                         float o4[4];
                         mxfp4_gemv_4rows(
                             use_avx2_,
-                            grp.w2_packed + static_cast<size_t>(r) * w2_pstride, w2_pstride,
-                            grp.w2_scale  + static_cast<size_t>(r) * w2_sstride, w2_sstride,
+                            grp.w2_packed + static_cast<size_t>(r) * w2p, w2p,
+                            raw_w2 ? nullptr : (grp.w2_scale + static_cast<size_t>(r) * w2s), w2s,
                             x, I, o4);
                         dst[r + 0] += o4[0] * wt;
                         dst[r + 1] += o4[1] * wt;
@@ -1229,18 +1404,20 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     }
                     for (; r < r1; ++r) {
                         dst[r] += mxfp4_dot_f32_avx2(
-                            grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
-                            grp.w2_scale  + static_cast<size_t>(r) * w2_sstride, x, I) * wt;
+                            grp.w2_packed + static_cast<size_t>(r) * w2p,
+                            raw_w2 ? nullptr : (grp.w2_scale + static_cast<size_t>(r) * w2s), x, I) * wt;
                     }
                 } else {
                     const float* x_ptrs[8];
                     for (int m = 0; m < cnt; ++m) x_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
                     float om[8];
+                    const bool raw_w2m = (grp.w2_scale == nullptr);
+                    const size_t w2pm = raw_w2m ? w2_raw_pstride : w2_pstride;
                     for (int r = r0; r < r1; ++r) {
                         mxfp4_row_multi_tok(
                             use_avx2_,
-                            grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
-                            grp.w2_scale  + static_cast<size_t>(r) * w2_sstride,
+                            grp.w2_packed + static_cast<size_t>(r) * w2pm,
+                            raw_w2m ? nullptr : (grp.w2_scale + static_cast<size_t>(r) * w2_sstride),
                             x_ptrs, cnt, I, om);
                         for (int m = 0; m < cnt; ++m) {
                             my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
@@ -1351,6 +1528,14 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     if (inter_buf_.size() < need_inter) inter_buf_.resize(need_inter);
     const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
+
+    if (probe_) {
+        probe_dispatch_ns_.store(static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count()),
+            std::memory_order_relaxed);
+        probe_first_ns_.store(0, std::memory_order_relaxed);
+    }
 
     auto run_phase = [&](int ph) {
         phase_.store(ph, std::memory_order_relaxed);

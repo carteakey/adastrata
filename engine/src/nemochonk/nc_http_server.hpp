@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -1269,6 +1270,7 @@ inline int run_openai_http_server(NcEngine& eng,
             (unsigned long long)req_counter, stream ? "SSE" : "JSON",
             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
         std::fflush(stderr);
+        eng.autosave_expert_profile();   // NC_EPROF_SAVE_EVERY: no-op unless both envs are set
         nc_close_sock(cli);
     }
 

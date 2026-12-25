@@ -33,10 +33,16 @@ struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
     NcQuantType w2_qtype = NcQuantType::MXFP4_OCP;
+    // MXFP4 rows come in two layouts, told apart by the scale pointer:
+    //   * split/OCP (scale != null): 16 B of pair-interleaved nibbles per 32 weights, row stride K/2, the
+    //     UE8M0 scale of each block in a parallel plane (row stride K/32);
+    //   * raw GGUF (scale == null, NC_RAW_MMAP_EXPERTS=1): the GGUF's own 17 B per 32 weights - byte 0 the
+    //     UE8M0 scale, low nibble j = weight j, high nibble j = weight j + 16 - so the row stride is 17*K/32
+    //     and the block's scale rides inside the row.  Only the AVX2 kernels decode this layout.
     const uint8_t* w1_packed = nullptr;  // MXFP4 w1, K-quant w1, or S_K w1 bytes
-    const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
+    const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K / raw GGUF rows)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
-    const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
+    const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K / raw GGUF rows)
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
@@ -64,6 +70,13 @@ int nc_usable_cpu_count();
 // so this must not oversubscribe the CPUs counted by nc_usable_cpu_count(). Always >= 1.
 int nc_auto_cpu_threads();
 
+// Opt-in per-layer timing for the cold-expert pool (NC_CPU_PROBE=1). The probe only records two
+// timestamps per dispatch; with the gate off nothing is written and the code path is unchanged.
+struct CpuPoolProbe {
+    bool   valid = false;
+    double first_arrive_us = 0.0;   // dispatch -> first worker entering the job
+};
+
 // Runtime-dispatched K-quant CPU activation quantizer & dot products (used by CpuMxfp4Pool & unit tests)
 void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept;
@@ -80,6 +93,10 @@ public:
     CpuMxfp4Pool& operator=(const CpuMxfp4Pool&) = delete;
 
     int num_threads() const { return num_threads_; }
+
+    // Opt-in diagnostics; see NC_CPU_PROBE in nc_cpu_mxfp4.cpp.
+    void set_probe(bool on) { probe_ = on; }
+    CpuPoolProbe take_probe() const;
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
     void run_groups(const CpuExpertGroup* groups, int n_groups,
@@ -103,6 +120,13 @@ private:
     void run_single_range(int tid);
 
     int num_threads_ = 1;
+    // Optional latency knobs. spin_us_ < 0 keeps the historical spin-yield-park ladder; pin_ and
+    // probe_ default off, so an unset environment reproduces the previous behaviour exactly.
+    int  spin_us_ = -1;
+    int  pin_ = 0;
+    bool probe_ = false;
+    std::atomic<uint64_t> probe_dispatch_ns_{0};
+    std::atomic<uint64_t> probe_first_ns_{0};
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};

@@ -4465,4 +4465,218 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
     k_wait_flag_ge<<<1, 1, 0, stream>>>(d_flag_dev, want_val, d_abort_dev, timeout_ns, d_timed_out);
 }
 
+
+// ============================================================================
+// NC_DEVICE_ROUTE=1: device-resident expert routing for T = 1 decode
+//   The three kernels below are the SINGLE place the device reads the router: pick the slots, run the
+//   resident w1, then run the resident w2.  The w1/w2 math is the batched single-expert math of
+//   k_mxfp4_w1_act_batched / k_mxfp4_w2_accum_batched, unchanged (same dot32_mxfp4_bf16, same
+//   warp shuffle reduction, same clamped-relu2), so one (k, row) contribution is bitwise what the
+//   batched kernel produces.  What differs is only the accumulation: ascending k order in one block per
+//   output element instead of atomicAdd from one block per task, which makes the sum deterministic.
+// ============================================================================
+
+__global__ void k_devroute_pick_slots(const int32_t* __restrict__ topk_ids,
+                                      const float* __restrict__ topk_wts,
+                                      const int32_t* __restrict__ slot_of, int E, int K,
+                                      int32_t* __restrict__ k_slot,
+                                      int32_t* __restrict__ k_tok,
+                                      float* __restrict__ k_wt) {
+    const int k = threadIdx.x;
+    if (k >= K) return;
+    const int e = topk_ids[k];                 // T == 1: the flat id index is k
+    int32_t s = -1;
+    if (e >= 0 && e < E && slot_of != nullptr) s = slot_of[e];
+    k_slot[k] = s;
+    k_tok[k]  = 0;
+    k_wt[k]   = topk_wts[k];
+}
+
+__global__ void __launch_bounds__(128, 4) k_mxfp4_devroute_w1(
+    const __nv_bfloat16* __restrict__ latent_in,
+    const int32_t* __restrict__ k_slot,
+    const int32_t* __restrict__ k_tok,
+    const uint8_t* __restrict__ pool, size_t expert_bytes,
+    size_t w1_packed_off, size_t w1_scale_off,
+    __nv_bfloat16* __restrict__ inter_out,
+    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
+
+    const int k = blockIdx.y;
+    const int32_t slot = k_slot[k];
+    if (slot < 0) return;                      // not resident: a CPU miss, handled by the host pool
+    const int sub_wid  = threadIdx.x >> 3;     // 0..15 (16 rows per 128-thread block)
+    const int sub_lane = threadIdx.x & 7;      // 0..7 (8 lanes/row = 128B coalesced line)
+    const int row      = blockIdx.x * 16 + sub_wid;
+    if (row >= inter_dim) return;
+
+    const int tok = k_tok[k];
+    const int n_blocks = latent_dim >> 5;
+    const uint8_t* base = pool + (size_t)slot * expert_bytes;
+    const uint4* wp = reinterpret_cast<const uint4*>(base + w1_packed_off + (int64_t)row * (latent_dim >> 1));
+    const uint8_t* sp = base + w1_scale_off + (int64_t)row * n_blocks;
+    const uint4* xp = reinterpret_cast<const uint4*>(latent_in + (int64_t)tok * latent_dim);
+
+    float acc = 0.0f;
+    for (int blk = sub_lane; blk < n_blocks; blk += 8) {
+        uint4 wv = nc_ld_cs_u4(wp + blk);
+        float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+        acc += dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2));
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    if (sub_lane == 0) {
+        inter_out[(int64_t)k * inter_dim + row] =
+            nc_f32_to_bf16_dev(d_clamped_relu2(acc, clamp_scale, inv_clamp));
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) k_mxfp4_devroute_w2(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const int32_t* __restrict__ k_slot,
+    const int32_t* __restrict__ k_tok,
+    const float* __restrict__ k_wt,
+    const uint8_t* __restrict__ pool, size_t expert_bytes,
+    size_t w2_packed_off, size_t w2_scale_off,
+    float* __restrict__ latent_accum,
+    int latent_dim, int inter_dim, int K) {
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + wid;
+    if (row >= latent_dim) return;
+
+    const int n_blocks = inter_dim >> 5;
+    const int tok = k_tok[0];                  // T == 1: one token, so one accumulator element per row
+    for (int k = 0; k < K; ++k) {              // ascending k: deterministic, no atomics
+        const int32_t slot = k_slot[k];
+        if (slot < 0) continue;                // uniform across the block
+        const uint8_t* base = pool + (size_t)slot * expert_bytes;
+        const uint4* wp = reinterpret_cast<const uint4*>(base + w2_packed_off + (int64_t)row * (inter_dim >> 1));
+        const uint8_t* sp = base + w2_scale_off + (int64_t)row * n_blocks;
+        const uint4* xp = reinterpret_cast<const uint4*>(inter_in + (int64_t)k * inter_dim);
+
+        float acc = 0.0f;
+        for (int blk = lane; blk < n_blocks; blk += 32) {
+            uint4 wv = nc_ld_cs_u4(wp + blk);
+            float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+            acc += dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2));
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) {
+            const int64_t off = (int64_t)tok * latent_dim + row;
+            latent_accum[off] = latent_accum[off] + acc * k_wt[k];
+        }
+    }
+}
+
+void nc_mxfp4_experts_gpu_devroute(
+    const __nv_bfloat16* latent_in,
+    const int32_t* d_topk_ids, const float* d_topk_wts,
+    const int32_t* d_slot, int E,
+    const uint8_t* d_pool, unsigned long long expert_bytes,
+    unsigned long long w1_packed_off, unsigned long long w1_scale_off,
+    unsigned long long w2_packed_off, unsigned long long w2_scale_off,
+    __nv_bfloat16* inter_scratch, float* latent_accum,
+    int32_t* d_k_slot, int32_t* d_k_tok, float* d_k_wt,
+    int T, int K, int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream) {
+    if (T != 1 || K <= 0 || K > 32 || latent_dim <= 0 || inter_dim <= 0) return;
+    if (d_slot == nullptr || d_pool == nullptr || inter_scratch == nullptr || latent_accum == nullptr) return;
+    k_devroute_pick_slots<<<1, 32, 0, stream>>>(
+        d_topk_ids, d_topk_wts, d_slot, E, K, d_k_slot, d_k_tok, d_k_wt);
+
+    dim3 g1((inter_dim + 15) / 16, K);
+    k_mxfp4_devroute_w1<<<g1, 128, 0, stream>>>(
+        latent_in, d_k_slot, d_k_tok, d_pool, (size_t)expert_bytes,
+        (size_t)w1_packed_off, (size_t)w1_scale_off, inter_scratch,
+        inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+
+    dim3 g2((latent_dim + 3) / 4);
+    k_mxfp4_devroute_w2<<<g2, 128, 0, stream>>>(
+        inter_scratch, d_k_slot, d_k_tok, d_k_wt, d_pool, (size_t)expert_bytes,
+        (size_t)w2_packed_off, (size_t)w2_scale_off, latent_accum,
+        latent_dim, inter_dim, K);
+}
+
+// ============================================================================
+// NC_GPU_RAW_CONVERT=1: raw GGUF MXFP4 rows -> split OCP layout, on the GPU
+//   Raw GGUF type-39 block (17 B): [0] = UE8M0 scale, [1..16] = low nibbles w[0..15],
+//   high nibbles w[16..31].  Split OCP output is exactly what nc_dq::convert_mxfp4_blk_to_ocp
+//   (nc_gguf.hpp:720) builds: a packed plane with 16 B per 32 weights and a separate scale plane.
+//   nib[0..15] = low nibbles, nib[16..31] = high nibbles,
+//   packed[j]   = (nib[2j] & 0xF) | ((nib[2j+1] & 0xF) << 4)   for j = 0..15,
+//   scale[b]    = raw[0].
+//   Substituting the definition of nib[] gives, for the same pair of source bytes (a = data[2j],
+//   b = data[2j+1], data[k] = src[1+k]):
+//     packed[j]     = (a & 0xF) | ((b & 0xF) << 4)        j = 0..7
+//     packed[8 + j] = (a >> 4)  | ((b >> 4)  << 4)        j = 0..7
+//   so one thread converts one 32-weight block with a single 16 B load and a single 16 B store.
+// ============================================================================
+__global__ void k_convert_mxfp4_raw_to_ocp(
+    const uint8_t* __restrict__ raw_w1, uint8_t* __restrict__ p1, uint8_t* __restrict__ s1,
+    int64_t n1_blocks, int nb1,
+    const uint8_t* __restrict__ raw_w2, uint8_t* __restrict__ p2, uint8_t* __restrict__ s2,
+    int64_t n2_blocks, int nb2) {
+
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n1_blocks + n2_blocks) return;
+    const bool second = (idx >= n1_blocks);
+    const int64_t li  = second ? (idx - n1_blocks) : idx;
+    const int nb      = second ? nb2 : nb1;
+    if (nb <= 0) return;
+    const int64_t r = li / nb;
+    const int64_t b = li - r * nb;
+
+    const uint8_t* src = (second ? raw_w2 : raw_w1) + (r * nb + b) * 17;
+    uint8_t* prow = (second ? p2 : p1) + (r * nb + b) * 16;
+    uint8_t* srow = (second ? s2 : s1) + (r * nb + b);
+
+    uint32_t out[4] = {0u, 0u, 0u, 0u};
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        // Raw GGUF blocks have 17-byte stride, so src+1 is not 16-byte aligned; read bytes directly.
+        const uint32_t a = src[1 + 2 * j];
+        const uint32_t c = src[1 + 2 * j + 1];
+        const uint32_t lo = (a & 0x0Fu) | ((c & 0x0Fu) << 4);
+        const uint32_t hi = (a >> 4)    | ((c >> 4)    << 4);
+        if (j < 4) out[0] |= lo << (8 * j);
+        else       out[1] |= lo << (8 * (j - 4));
+        if (j < 4) out[2] |= hi << (8 * j);
+        else       out[3] |= hi << (8 * (j - 4));
+    }
+    if (((uintptr_t)prow & 15u) == 0) {
+        *reinterpret_cast<uint4*>(prow) = make_uint4(out[0], out[1], out[2], out[3]);
+    } else {
+        const uint32_t words[4] = {out[0], out[1], out[2], out[3]};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            prow[4 * q + 0] = (uint8_t)(words[q] & 0xFFu);
+            prow[4 * q + 1] = (uint8_t)((words[q] >> 8) & 0xFFu);
+            prow[4 * q + 2] = (uint8_t)((words[q] >> 16) & 0xFFu);
+            prow[4 * q + 3] = (uint8_t)((words[q] >> 24) & 0xFFu);
+        }
+    }
+    srow[0] = src[0];
+}
+
+void nc_convert_mxfp4_raw_to_ocp_gpu(
+    const uint8_t* d_raw_w1, const uint8_t* d_raw_w2,
+    uint8_t* d_w1_packed, uint8_t* d_w1_scale,
+    uint8_t* d_w2_packed, uint8_t* d_w2_scale,
+    int w1_rows, int w1_k, int w2_rows, int w2_k, cudaStream_t stream) {
+    const int nb1 = w1_k / 32;
+    const int nb2 = w2_k / 32;
+    if (nb1 <= 0 && nb2 <= 0) return;
+    const int64_t n1 = (nb1 > 0) ? (int64_t)w1_rows * nb1 : 0;
+    const int64_t n2 = (nb2 > 0) ? (int64_t)w2_rows * nb2 : 0;
+    if (n1 + n2 <= 0) return;
+    const int block = 256;
+    const int64_t total = n1 + n2;
+    const int grid = (int)((total + block - 1) / block);
+    k_convert_mxfp4_raw_to_ocp<<<grid, block, 0, stream>>>(
+        d_raw_w1, d_w1_packed, d_w1_scale, n1, nb1,
+        d_raw_w2, d_w2_packed, d_w2_scale, n2, nb2);
+}
+
 }  // namespace strata::nemochonk

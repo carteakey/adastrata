@@ -364,4 +364,32 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
                      uint64_t timeout_ns = 5000000000ULL,
                      uint32_t* d_timed_out = nullptr);
 
+
+// ---- NC_DEVICE_ROUTE=1: device-resident expert routing for T = 1 decode ----
+// The device reads the router ids/weights and the layer's expert->slot table itself, so the resident experts
+// run without the host ever seeing the ids.  Slots come from the same table the host LRU keeps: an id whose
+// slot is -1 is simply skipped (it is a CPU miss).  Contributions are accumulated in ascending k order, one
+// element per block, so the result is deterministic (the host-plan path accumulates with atomicAdd).
+void nc_mxfp4_experts_gpu_devroute(
+    const __nv_bfloat16* latent_in,
+    const int32_t* d_topk_ids, const float* d_topk_wts,
+    const int32_t* d_slot, int E,
+    const uint8_t* d_pool, unsigned long long expert_bytes,
+    unsigned long long w1_packed_off, unsigned long long w1_scale_off,
+    unsigned long long w2_packed_off, unsigned long long w2_scale_off,
+    __nv_bfloat16* inter_scratch, float* latent_accum,
+    int32_t* d_k_slot, int32_t* d_k_tok, float* d_k_wt,
+    int T, int K, int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream);
+
+// ---- NC_GPU_RAW_CONVERT=1: raw GGUF MXFP4 -> split OCP, one launch, both expert matrices ----
+// Bitwise identical to nc_dq::convert_mxfp4_blk_to_ocp for the same bytes (unit tested in
+// nc_unit_test.cpp).  All pointers are device pointers; the W1/W2 raw blocks must be contiguous
+// rows of 17-byte blocks exactly as they sit in the GGUF file.
+void nc_convert_mxfp4_raw_to_ocp_gpu(
+    const uint8_t* d_raw_w1, const uint8_t* d_raw_w2,
+    uint8_t* d_w1_packed, uint8_t* d_w1_scale,
+    uint8_t* d_w2_packed, uint8_t* d_w2_scale,
+    int w1_rows, int w1_k, int w2_rows, int w2_k, cudaStream_t stream);
+
 }  // namespace strata::nemochonk

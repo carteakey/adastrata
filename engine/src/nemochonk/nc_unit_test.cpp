@@ -17,6 +17,13 @@
 #include <set>
 #include <vector>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 using namespace strata::nemochonk;
 
 static inline uint16_t f32_to_bf16(float x) {
@@ -2326,6 +2333,243 @@ static bool test_tekken_consecutive_turns() {
     return pass;
 }
 
+// ---- NC_RAW_MMAP_EXPERTS=1: raw GGUF rows must give the split layout's answer, bit for bit --------------
+// A synthetic expert written in both layouts (raw 17 B blocks, and the split/OCP form the loader used to
+// build) must produce identical CPU expert output: same weights, same FMA order, same reduction.
+// ---- NC_DEVICE_ROUTE=1: device routing vs the host dispatch plan ---------------------------------------
+// The device path runs the resident experts from a device-resident slot table, accumulating in ascending k
+// order (deterministic, no atomics).  The host plan runs nc_mxfp4_experts_gpu_batched over the same resident
+// experts, which accumulates with atomicAdd, so with one resident expert the two must agree bitwise and with
+// several they must agree to float-association noise; a non-resident id must contribute nothing either way.
+static bool test_device_route_vs_host_plan() {
+    const int L = 64, I = 128;              // L % 32 == 0, I % 16 == 0, L % 4 == 0
+    const size_t nb1 = (size_t)(L / 32), nb2 = (size_t)(I / 32);
+    const size_t w1p = (size_t)I * (L / 2), w1s = (size_t)I * nb1;
+    const size_t w2p = (size_t)L * (I / 2), w2s = (size_t)L * nb2;
+    const size_t eb = w1p + w1s + w2p + w2s;
+    const int E = 8, NSLOT = 3;
+
+    std::mt19937 rng(9182);
+    std::vector<uint8_t> pool((size_t)NSLOT * eb);
+    for (auto& b : pool) b = (uint8_t)(rng() & 0xFF);
+    for (size_t e = 0; e < (size_t)NSLOT; ++e) {                    // live UE8M0 scales
+        uint8_t* base = pool.data() + e * eb;
+        for (size_t i = 0; i < w1s; ++i) base[w1p + i] = (uint8_t)(120 + (rng() % 6));
+        for (size_t i = 0; i < w2s; ++i) base[w1p + w1s + w2p + i] = (uint8_t)(120 + (rng() % 6));
+    }
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<uint16_t> lat_bf((size_t)L);
+    for (int i = 0; i < L; ++i) lat_bf[(size_t)i] = f32_to_bf16(nd(rng));
+
+    // expert -> slot: 1 -> 0, 5 -> 1, 7 -> 2 (the rest are CPU misses)
+    std::vector<int32_t> h_slot((size_t)E, -1);
+    h_slot[1] = 0; h_slot[5] = 1; h_slot[7] = 2;
+
+    uint8_t* d_pool = nullptr;
+    int32_t* d_slot = nullptr;
+    float* d_accum = nullptr;
+    __nv_bfloat16* d_lat = nullptr; __nv_bfloat16* d_inter = nullptr;
+    bool ok = cudaMalloc((void**)&d_pool, pool.size()) == cudaSuccess
+           && cudaMalloc((void**)&d_slot, (size_t)E * sizeof(int32_t)) == cudaSuccess
+           && cudaMalloc((void**)&d_accum, (size_t)L * sizeof(float)) == cudaSuccess
+           && cudaMalloc((void**)&d_lat, (size_t)L * sizeof(__nv_bfloat16)) == cudaSuccess
+           && cudaMalloc((void**)&d_inter, (size_t)8 * I * sizeof(__nv_bfloat16)) == cudaSuccess;
+    int32_t* d_k_slot = nullptr; int32_t* d_k_tok = nullptr; float* d_k_wt = nullptr;
+    ok = ok && cudaMalloc((void**)&d_k_slot, 32 * sizeof(int32_t)) == cudaSuccess
+            && cudaMalloc((void**)&d_k_tok,  32 * sizeof(int32_t)) == cudaSuccess
+            && cudaMalloc((void**)&d_k_wt,   32 * sizeof(float))   == cudaSuccess;
+    if (!ok) { std::printf("  test_device_route_vs_host_plan: cudaMalloc failed\n"); return false; }
+
+    ok = cudaMemcpy(d_pool, pool.data(), pool.size(), cudaMemcpyHostToDevice) == cudaSuccess
+      && cudaMemcpy(d_slot, h_slot.data(), h_slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess
+      && cudaMemcpy(d_lat, lat_bf.data(), lat_bf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (!ok) { std::printf("  test_device_route_vs_host_plan: cudaMemcpy(H2D) failed\n"); return false; }
+
+    bool pass = true;
+    // Builds 0..1: sub-check A is one resident id (bitwise), sub-check B is three residents + one miss.
+    for (int variant = 0; variant < 2; ++variant) {
+        const int K = (variant == 0) ? 1 : 4;
+        const int32_t ids_h[4] = {1, 2, 5, 7};
+        const float wts_h[4] = {0.5f, 0.25f, 0.75f, 0.125f};
+        std::vector<int32_t> ids((size_t)K);
+        std::vector<float> wts((size_t)K);
+        for (int k = 0; k < K; ++k) { ids[(size_t)k] = ids_h[k]; wts[(size_t)k] = wts_h[k]; }
+        int32_t* d_ids2 = nullptr; float* d_wts2 = nullptr;
+        cudaMalloc((void**)&d_ids2, (size_t)K * sizeof(int32_t));
+        cudaMalloc((void**)&d_wts2, (size_t)K * sizeof(float));
+        cudaMemcpy(d_ids2, ids.data(), (size_t)K * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wts2, wts.data(), (size_t)K * sizeof(float), cudaMemcpyHostToDevice);
+
+        // (a) device route
+        cudaMemset(d_accum, 0, (size_t)L * sizeof(float));
+        nc_mxfp4_experts_gpu_devroute(
+            d_lat, d_ids2, d_wts2, d_slot, E, d_pool, (unsigned long long)eb,
+            0ull, (unsigned long long)w1p,
+            (unsigned long long)(w1p + w1s), (unsigned long long)(w1p + w1s + w2p),
+            d_inter, d_accum, d_k_slot, d_k_tok, d_k_wt,
+            1, K, L, I, 16.0f, 0);
+        std::vector<float> out_dev((size_t)L, 0.0f);
+        cudaMemcpy(out_dev.data(), d_accum, (size_t)L * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaDeviceSynchronize();
+
+        // (b) the host plan: the resident ids only, in k order, as nc_engine builds the packet
+        std::vector<int32_t> r_ids; std::vector<float> r_wts;
+        for (int k = 0; k < K; ++k) if (h_slot[(size_t)ids[(size_t)k]] >= 0) { r_ids.push_back(0); r_wts.push_back(wts[(size_t)k]); }
+        const int nr = (int)r_ids.size();
+        std::vector<const uint8_t*> h_w1, h_s1, h_w2, h_s2;
+        for (int k = 0; k < K; ++k) {
+            const int32_t sl = h_slot[(size_t)ids[(size_t)k]];
+            if (sl < 0) continue;
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(pool.data()) + (size_t)sl * eb;
+            h_w1.push_back(base);
+            h_s1.push_back(base + w1p);
+            h_w2.push_back(base + w1p + w1s);
+            h_s2.push_back(base + w1p + w1s + w2p);
+        }
+        const uint8_t** d_w1p = nullptr; const uint8_t** d_s1p = nullptr;
+        const uint8_t** d_w2p = nullptr; const uint8_t** d_s2p = nullptr;
+        cudaMalloc((void**)&d_w1p, (size_t)nr * sizeof(void*));
+        cudaMalloc((void**)&d_s1p, (size_t)nr * sizeof(void*));
+        cudaMalloc((void**)&d_w2p, (size_t)nr * sizeof(void*));
+        cudaMalloc((void**)&d_s2p, (size_t)nr * sizeof(void*));
+        cudaMemcpy(d_w1p, h_w1.data(), (size_t)nr * sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_s1p, h_s1.data(), (size_t)nr * sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w2p, h_w2.data(), (size_t)nr * sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_s2p, h_s2.data(), (size_t)nr * sizeof(void*), cudaMemcpyHostToDevice);
+        std::vector<int32_t> h_tok((size_t)nr, 0);
+        int32_t* d_tok2 = nullptr; float* d_wts3 = nullptr;
+        cudaMalloc((void**)&d_tok2, (size_t)nr * sizeof(int32_t));
+        cudaMalloc((void**)&d_wts3, (size_t)nr * sizeof(float));
+        cudaMemcpy(d_tok2, h_tok.data(), (size_t)nr * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wts3, r_wts.data(), (size_t)nr * sizeof(float), cudaMemcpyHostToDevice);
+
+        cudaMemset(d_accum, 0, (size_t)L * sizeof(float));
+        nc_mxfp4_experts_gpu_batched(d_lat, d_w1p, d_s1p, d_w2p, d_s2p, d_tok2, d_wts3,
+                                     d_inter, d_accum, nr, L, I, 16.0f, 0);
+        std::vector<float> out_host((size_t)L, 0.0f);
+        cudaMemcpy(out_host.data(), d_accum, (size_t)L * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaDeviceSynchronize();
+
+        double max_abs = 0.0, max_rel = 0.0;
+        int exact = 0;
+        for (int i = 0; i < L; ++i) {
+            const double a = (double) out_dev[(size_t)i], b = (double) out_host[(size_t)i];
+            if (std::memcmp(&out_dev[(size_t)i], &out_host[(size_t)i], sizeof(float)) == 0) ++exact;
+            max_abs = std::max(max_abs, std::fabs(a - b));
+            const double den = std::max(1e-12, std::fabs(a) + std::fabs(b));
+            max_rel = std::max(max_rel, std::fabs(a - b) / den);
+        }
+        const bool bitwise = (exact == L);
+        const bool good = (variant == 0) ? bitwise : (max_rel <= 1e-5);
+        pass = pass && good;
+        std::printf("  test_device_route_vs_host_plan[%s]: K=%d resident=%d, %d/%d bitwise, max|d|=%.3e max rel=%.3e (%s)\n",
+                    variant == 0 ? "single" : "mixed", K, nr, exact, L, max_abs, max_rel,
+                    good ? (bitwise ? "bitwise equal" : "within 1e-5") : "FAIL");
+
+        cudaFree(d_w1p); cudaFree(d_s1p); cudaFree(d_w2p); cudaFree(d_s2p);
+        cudaFree(d_tok2); cudaFree(d_wts3); cudaFree(d_ids2); cudaFree(d_wts2);
+    }
+
+    cudaFree(d_k_slot); cudaFree(d_k_tok); cudaFree(d_k_wt);
+    cudaFree(d_pool); cudaFree(d_slot); cudaFree(d_accum); cudaFree(d_lat); cudaFree(d_inter);
+    return pass;
+}
+
+static bool test_raw_mxfp4_cpu_equals_converted() {
+    if (!nc_cpu_has_avx2()) {
+        std::printf("  test_raw_mxfp4_cpu_equals_converted: SKIP (no AVX2; raw rows are not decoded here)\n");
+        return true;
+    }
+    std::mt19937 rng(20261218);
+    const int T = 3, L = 64, I = 128;                     // both multiples of 32
+    const size_t nb1 = (size_t)(L / 32), nb2 = (size_t)(I / 32);
+    std::vector<uint8_t> raw1((size_t)I * nb1 * 17), raw2((size_t)L * nb2 * 17), raw1s((size_t)I * nb1), raw2s((size_t)L * nb2);
+    for (size_t i = 0; i < raw1.size(); ++i) raw1[i] = (uint8_t)(rng() & 0xFF);
+    for (size_t i = 0; i < raw2.size(); ++i) raw2[i] = (uint8_t)(rng() & 0xFF);
+    for (size_t i = 0; i < raw1s.size(); ++i) raw1s[i] = (uint8_t)(120 + (rng() % 8));   // 2^-7 .. 2^0
+    for (size_t i = 0; i < raw2s.size(); ++i) raw2s[i] = (uint8_t)(120 + (rng() % 8));
+
+    std::vector<uint8_t> ocp1p((size_t)I * (L / 2)), ocp1s(raw1s.size());
+    std::vector<uint8_t> ocp2p((size_t)L * (I / 2)), ocp2s(raw2s.size());
+    nc_dq::convert_mxfp4_blk_to_ocp(raw1.data(), ocp1p.data(), ocp1s.data(), I, L);
+    nc_dq::convert_mxfp4_blk_to_ocp(raw2.data(), ocp2p.data(), ocp2s.data(), L, I);
+
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> lat((size_t)T * L);
+    for (auto& x : lat) x = nd(rng);
+
+    CpuMxfp4Pool pool(4);
+    std::vector<float> out_raw((size_t)T * L, 0.0f), out_ocp((size_t)T * L, 0.0f);
+    std::vector<CpuExpertTask> t_raw(T), t_ocp(T);
+    for (int t = 0; t < T; ++t) {
+        const float* x = lat.data() + (size_t)t * L;
+        const float w = 0.25f * (t + 1);
+        t_raw[t] = {raw1.data(), nullptr,  raw2.data(), nullptr,  x, w, t};   // scale null => raw GGUF
+        t_ocp[t] = {ocp1p.data(), ocp1s.data(), ocp2p.data(), ocp2s.data(), x, w, t};
+    }
+    pool.run_tasks(t_ocp.data(), T, out_ocp.data(), T, L, I, 16.0f);
+    pool.run_tasks(t_raw.data(), T, out_raw.data(), T, L, I, 16.0f);
+
+    int bad = 0;
+    for (size_t i = 0; i < out_ocp.size(); ++i) {
+        if (std::memcmp(&out_ocp[i], &out_raw[i], sizeof(float)) != 0) ++bad;
+    }
+    std::printf("  test_raw_mxfp4_cpu_equals_converted: %zu outputs, %d differ (%s)\n",
+                out_ocp.size(), bad, bad == 0 ? "bitwise equal" : "FAIL");
+    return bad == 0;
+}
+
+// ---- NC_RAW_MMAP_EXPERTS=1: converting the mapped rows at upload == converting them at load ------------
+// The mapping is the file's own bytes, so a conversion taken from the mmap and one taken from the reader's
+// pread must be byte-identical: that is exactly what lets VRAM promotions convert at upload time and still
+// hold what the loader would have built.
+static bool test_raw_mxfp4_upload_convert_matches_load() {
+#if defined(__linux__)
+    const int L = 64, I = 96;
+    const size_t w1_raw = (size_t)I * (size_t)(L / 32) * 17, w2_raw = (size_t)L * (size_t)(I / 32) * 17;
+    std::mt19937 rng(4242);
+    std::vector<uint8_t> raw(w1_raw + w2_raw);
+    for (auto& b : raw) b = (uint8_t)(rng() & 0xFF);
+    for (size_t i = 0; i < raw.size(); i += 17) raw[i] = (uint8_t)(120 + (rng() % 8));   // a live scale byte
+
+    char tmpl[] = "/tmp/nc_raw_expert_XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    if (fd < 0) { std::printf("  test_raw_mxfp4_upload_convert_matches_load: mkstemp failed\n"); return false; }
+    bool ok = true;
+    if (::write(fd, raw.data(), raw.size()) != (ssize_t)raw.size()) ok = false;
+    void* map = MAP_FAILED;
+    if (ok) map = ::mmap(nullptr, raw.size(), PROT_READ, MAP_PRIVATE, fd, 0);
+    if (ok && map == MAP_FAILED) ok = false;
+    std::vector<uint8_t> pread_buf(raw.size());
+    if (ok && ::pread(fd, pread_buf.data(), pread_buf.size(), 0) != (ssize_t)pread_buf.size()) ok = false;
+    if (ok) {
+        const uint8_t* mapped = static_cast<const uint8_t*>(map);
+        ok = std::memcmp(mapped, pread_buf.data(), raw.size()) == 0;   // mapping == file bytes
+
+        // Upload-time conversion (from the map) vs load-time conversion (from the reader's bytes).
+        std::vector<uint8_t> up_p1((size_t)I * (L / 2)), up_s1((size_t)I * (L / 32));
+        std::vector<uint8_t> up_p2((size_t)L * (I / 2)), up_s2((size_t)L * (I / 32));
+        std::vector<uint8_t> ld_p1(up_p1.size()), ld_s1(up_s1.size()), ld_p2(up_p2.size()), ld_s2(up_s2.size());
+        nc_dq::convert_mxfp4_blk_to_ocp(mapped, up_p1.data(), up_s1.data(), I, L);
+        nc_dq::convert_mxfp4_blk_to_ocp(mapped + w1_raw, up_p2.data(), up_s2.data(), L, I);
+        nc_dq::convert_mxfp4_blk_to_ocp(pread_buf.data(), ld_p1.data(), ld_s1.data(), I, L);
+        nc_dq::convert_mxfp4_blk_to_ocp(pread_buf.data() + w1_raw, ld_p2.data(), ld_s2.data(), L, I);
+        ok = ok && std::memcmp(up_p1.data(), ld_p1.data(), up_p1.size()) == 0
+                && std::memcmp(up_s1.data(), ld_s1.data(), up_s1.size()) == 0
+                && std::memcmp(up_p2.data(), ld_p2.data(), up_p2.size()) == 0
+                && std::memcmp(up_s2.data(), ld_s2.data(), up_s2.size()) == 0;
+    }
+    if (map != MAP_FAILED) ::munmap(map, raw.size());
+    ::close(fd);
+    ::unlink(tmpl);
+    std::printf("  test_raw_mxfp4_upload_convert_matches_load: %s\n", ok ? "bytewise equal" : "FAIL");
+    return ok;
+#else
+    std::printf("  test_raw_mxfp4_upload_convert_matches_load: SKIP (POSIX mmap only)\n");
+    return true;
+#endif
+}
+
 static bool test_f32_to_bf16_cpu() {
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-25.0f, 25.0f);
@@ -2843,11 +3087,65 @@ static bool test_prefix_split_pos() {
     return ok;
 }
 
+static bool test_gpu_raw_convert_matches_host() {
+    // NC_GPU_RAW_CONVERT=1: k_convert_mxfp4_raw_to_ocp must produce bytewise what
+    // nc_dq::convert_mxfp4_blk_to_ocp (nc_gguf.hpp:720) produces for the same raw GGUF rows.
+    const int L = 768, I = 4096;                                   // NemoChonk expert shape
+    const size_t w1_raw = (size_t)I * (size_t)(L / 32) * 17;
+    const size_t w2_raw = (size_t)L * (size_t)(I / 32) * 17;
+    std::mt19937 rng(90210);
+    std::vector<uint8_t> raw(w1_raw + w2_raw);
+    for (auto& b : raw) b = (uint8_t)(rng() & 0xFF);
+    for (size_t i = 0; i < raw.size(); i += 17) raw[i] = (uint8_t)(120 + (rng() % 10));   // live scale byte
+
+    std::vector<uint8_t> ref_p1((size_t)I * (L / 2)), ref_s1((size_t)I * (L / 32));
+    std::vector<uint8_t> ref_p2((size_t)L * (I / 2)), ref_s2((size_t)L * (I / 32));
+    nc_dq::convert_mxfp4_blk_to_ocp(raw.data(), ref_p1.data(), ref_s1.data(), I, L);
+    nc_dq::convert_mxfp4_blk_to_ocp(raw.data() + w1_raw, ref_p2.data(), ref_s2.data(), L, I);
+
+    uint8_t *d_raw = nullptr, *d_p1 = nullptr, *d_s1 = nullptr, *d_p2 = nullptr, *d_s2 = nullptr;
+    bool ok = cudaMalloc(&d_raw, raw.size()) == cudaSuccess
+              && cudaMalloc(&d_p1, ref_p1.size()) == cudaSuccess
+              && cudaMalloc(&d_s1, ref_s1.size()) == cudaSuccess
+              && cudaMalloc(&d_p2, ref_p2.size()) == cudaSuccess
+              && cudaMalloc(&d_s2, ref_s2.size()) == cudaSuccess;
+    if (ok) ok = cudaMemcpy(d_raw, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        nc_convert_mxfp4_raw_to_ocp_gpu(d_raw, d_raw + w1_raw, d_p1, d_s1, d_p2, d_s2,
+                                        I, L, L, I, (cudaStream_t)0);
+        ok = cudaDeviceSynchronize() == cudaSuccess;
+    }
+    std::vector<uint8_t> got_p1(ref_p1.size()), got_s1(ref_s1.size());
+    std::vector<uint8_t> got_p2(ref_p2.size()), got_s2(ref_s2.size());
+    if (ok) ok = cudaMemcpy(got_p1.data(), d_p1, ref_p1.size(), cudaMemcpyDeviceToHost) == cudaSuccess
+                 && cudaMemcpy(got_s1.data(), d_s1, ref_s1.size(), cudaMemcpyDeviceToHost) == cudaSuccess
+                 && cudaMemcpy(got_p2.data(), d_p2, ref_p2.size(), cudaMemcpyDeviceToHost) == cudaSuccess
+                 && cudaMemcpy(got_s2.data(), d_s2, ref_s2.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (ok) {
+        ok = std::memcmp(got_p1.data(), ref_p1.data(), ref_p1.size()) == 0
+             && std::memcmp(got_s1.data(), ref_s1.data(), ref_s1.size()) == 0
+             && std::memcmp(got_p2.data(), ref_p2.data(), ref_p2.size()) == 0
+             && std::memcmp(got_s2.data(), ref_s2.data(), ref_s2.size()) == 0;
+    }
+    if (d_raw) cudaFree(d_raw);
+    if (d_p1) cudaFree(d_p1);
+    if (d_s1) cudaFree(d_s1);
+    if (d_p2) cudaFree(d_p2);
+    if (d_s2) cudaFree(d_s2);
+    std::printf("  test_gpu_raw_convert_matches_host: %s (W1 %dx%d, W2 %dx%d, %.2f MiB raw)\n",
+                ok ? "bytewise equal" : "FAIL", I, L, L, I, raw.size() / 1048576.0);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
+    ok &= test_device_route_vs_host_plan();
+    ok &= test_raw_mxfp4_cpu_equals_converted();
+    ok &= test_raw_mxfp4_upload_convert_matches_load();
+    ok &= test_gpu_raw_convert_matches_host();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -15,6 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -145,6 +149,11 @@ void print_usage() {
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
+        "  --score-tokens FILE    Teacher-forced scoring: feed these token ids (comma/space separated) as ground\n"
+        "                         truth and emit the engine top-1 at every scored position (quality gate)\n"
+        "  --score-out FILE       Write `<k> <position> 1 0 <argmax>` window-hash rows (qwen4-strata-kld.py --hashes)\n"
+        "  --score-first N        First scored position (default: n_ids/2, llama.cpp --kl-divergence-base convention)\n"
+        "  --score-top N          Token ids emitted per position (default: 1)\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
@@ -536,6 +545,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string score_tokens_path, score_out_path;
+    int score_first = -1;
+    int score_top = 1;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -617,6 +629,10 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
+        else if (a == "--score-tokens") score_tokens_path = nx();
+        else if (a == "--score-out") score_out_path = nx();
+        else if (a == "--score-first") score_first = std::atoi(nx().c_str());
+        else if (a == "--score-top") score_top = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
@@ -689,6 +705,143 @@ int main(int argc, char** argv) {
     if (!eng.load(opts, err)) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
+    }
+
+    // NC_EPROF_SAVE=<path>: flush the NCEPROF1 hit histogram when the process is asked to stop.
+    // Without this a SIGTERM (what every harness uses to end a run) kills the process before the
+    // NcEngine destructor runs, so no .eprof is ever written from --port mode.
+    if (const char* save_path = std::getenv("NC_EPROF_SAVE"); save_path != nullptr && *save_path != '\0') {
+#if defined(__unix__) || defined(__APPLE__)
+        static int sig_pipe[2] = {-1, -1};
+        if (::pipe(sig_pipe) == 0) {
+            static NcEngine* g_eng = &eng;
+            static int* g_pipe = sig_pipe;
+            static const char* g_save = save_path;
+            auto handler = [](int) {
+                const char b = 1;
+                const ssize_t ignored = ::write(g_pipe[1], &b, 1);
+                (void)ignored;
+            };
+            struct sigaction sa {};
+            sa.sa_handler = handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_RESTART;
+            ::sigaction(SIGINT, &sa, nullptr);
+            ::sigaction(SIGTERM, &sa, nullptr);
+            // Captureless: g_eng/g_pipe/g_save are function-local statics, so no lifetime question.
+            std::thread([]() {
+                char b = 0;
+                while (::read(g_pipe[0], &b, 1) == 1) {
+                    g_eng->flush_expert_profile();
+                    std::fprintf(stderr, "[nc] eprof: stopped on signal, profile at %s\n", g_save);
+                    // The handler runs while the engine may be mid-request; exit without unwinding.
+                    std::_Exit(0);
+                }
+            }).detach();
+        }
+#endif
+    }
+
+    // Teacher-forced scoring mode (quality gate, opt-in). Feeds the *reference's* token ids and emits the
+    // engine top-1 at every scored position as one-token window-hash rows, so
+    // bench-models/qwen4-strata-kld.py compare --hashes grades this engine with no new scorer.
+    // Rows are `<k> <position> 1 0 <argmax>`: k is a running row index, the third field is the window size
+    // (1 token, so every row is teacher-forced and the grader's "row after a rejected draft" rule never
+    // applies), the fourth is a reserved hash slot, and the argmax list starts at field 4.
+    // first..n-2 are scored: position p's row is the prediction after consuming tokens 0..p, the same
+    // convention llama.cpp's --kl-divergence-base uses (it scores n_ctx/2 .. n_ctx-2).
+    if (!score_tokens_path.empty()) {
+        if (score_out_path.empty()) {
+            std::fprintf(stderr, "ERROR: --score-tokens requires --score-out PATH\n");
+            return 2;
+        }
+        std::ifstream sfs(score_tokens_path);
+        if (!sfs) {
+            std::fprintf(stderr, "ERROR: cannot open --score-tokens %s\n", score_tokens_path.c_str());
+            return 2;
+        }
+        std::stringstream ss;
+        ss << sfs.rdbuf();
+        std::string raw = ss.str();
+        for (char& ch : raw) {
+            if (ch != '-' && (ch < '0' || ch > '9')) ch = ',';
+        }
+        const std::vector<int> sids = parse_csv_ints(raw);
+        const int n_sid = (int)sids.size();
+        if (n_sid < 8) {
+            std::fprintf(stderr, "ERROR: --score-tokens %s parsed %d ids, need at least 8\n",
+                         score_tokens_path.c_str(), n_sid);
+            return 2;
+        }
+        const int first = score_first >= 0 ? score_first : n_sid / 2;
+        if (first < 1 || first > n_sid - 2) {
+            std::fprintf(stderr, "ERROR: --score-first %d outside 1..%d for %d ids\n",
+                         first, n_sid - 2, n_sid);
+            return 2;
+        }
+        if (n_sid > opts.max_ctx) {
+            std::fprintf(stderr, "ERROR: --score-tokens has %d ids but --ctx is %d\n", n_sid, opts.max_ctx);
+            return 2;
+        }
+        std::ofstream sofs(score_out_path, std::ios::trunc);
+        if (!sofs) {
+            std::fprintf(stderr, "ERROR: cannot write --score-out %s\n", score_out_path.c_str());
+            return 2;
+        }
+
+        std::vector<float> slogits;
+        int greedy = 0;
+        auto score_emit = [&](int k, int pos) {
+            const int v = (int)slogits.size();
+            if (v <= 0) return false;
+            const int want = std::min(score_top, v);
+            if (want <= 1) {
+                int best = 0;
+                float bv = slogits[0];
+                for (int i = 1; i < v; ++i) {
+                    if (slogits[(size_t)i] > bv) { bv = slogits[(size_t)i]; best = i; }
+                }
+                sofs << k << ' ' << pos << " 1 0 " << best << '\n';
+            } else {
+                std::vector<std::pair<float, int>> top;
+                top.reserve((size_t)v);
+                for (int i = 0; i < v; ++i) top.push_back({slogits[(size_t)i], i});
+                std::partial_sort(top.begin(), top.begin() + want, top.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                sofs << k << ' ' << pos << " 1 0";
+                for (int i = 0; i < want; ++i) sofs << ' ' << top[(size_t)i].second;
+                sofs << '\n';
+            }
+            return true;
+        };
+
+        eng.reset_state();
+        eng.reset_stats();
+        const auto t_s0 = std::chrono::steady_clock::now();
+        if (!eng.forward_tokens(sids.data(), first + 1, true, &slogits, &greedy, err)) {
+            std::fprintf(stderr, "ERROR in score prefill: %s\n", err.c_str());
+            return 1;
+        }
+        int rows = 0;
+        if (!score_emit(rows++, first)) {
+            std::fprintf(stderr, "ERROR: score prefill produced no logits\n");
+            return 1;
+        }
+        for (int p = first + 1; p <= n_sid - 2; ++p) {
+            if (!eng.forward_tokens(&sids[(size_t)p], 1, true, &slogits, &greedy, err)) {
+                std::fprintf(stderr, "ERROR in score step %d: %s\n", p, err.c_str());
+                return 1;
+            }
+            if (!score_emit(rows++, p)) {
+                std::fprintf(stderr, "ERROR: score step %d produced no logits\n", p);
+                return 1;
+            }
+        }
+        sofs.flush();
+        const double s_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_s0).count();
+        std::fprintf(stderr, "[nc] score: %d positions (%d..%d) in %.2fs (%.2f pos/s) -> %s\n",
+                     rows, first, n_sid - 2, s_s, (double)rows / std::max(s_s, 1e-9), score_out_path.c_str());
+        return 0;
     }
 
     if (do_serve) return run_serve(eng, opts);
