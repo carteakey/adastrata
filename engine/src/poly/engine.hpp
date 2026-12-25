@@ -656,7 +656,13 @@ public:
     /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
-    bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
+    bool drafts() const {
+        if (next_) return next_->drafts();
+        if (draft_) return true;
+        if (!block_guess_) return false;
+        static const bool force = []() { const char* e = std::getenv("STRATA_FORCE_BLOCK_DRAFT"); return e && e[0] == '1'; }();
+        return force || own_blocks() || all_cached();
+    }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
