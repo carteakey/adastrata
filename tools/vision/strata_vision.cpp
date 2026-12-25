@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
     // what is really left; allocating ~1 GB later, on a GPU the engine has filled, made Windows page GPU memory and
     // the engine crawl to a standstill.  (A square image well above any cap; mtmd scales it to the token limit.)
     {
-        const uint32_t side = 2048;
+        const uint32_t side = gpu ? 2048 : 512;
         std::vector<unsigned char> rgb((size_t) side * side * 3, 128);
         mtmd_bitmap* bm = mtmd_bitmap_init(side, side, rgb.data());
         mtmd_input_chunks* chunks = mtmd_input_chunks_init();

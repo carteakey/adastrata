@@ -206,10 +206,25 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note = "hugetlb 2 MB pages";
         return p;
     }
-    note = "MAP_HUGETLB unavailable (no hugetlb pool configured?); using 4 KB pages";
     p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+        if (madvise(p, bytes, MADV_HUGEPAGE) == 0) {
+            got = PageBacking::LargePages;
+            note = "madvise MADV_HUGEPAGE 2 MB transparent huge pages (StrataGP THP)";
+        } else {
+            got = PageBacking::NormalPages;
+            note = "MAP_HUGETLB unavailable; using 4 KB pages";
+        }
+#else
+        got = PageBacking::NormalPages;
+        note = "MAP_HUGETLB unavailable; using 4 KB pages";
+#endif
+        return p;
+    }
+    note = "mmap failed entirely";
     got = PageBacking::NormalPages;
-    return p == MAP_FAILED ? nullptr : p;
+    return nullptr;
 #endif
 }
 
