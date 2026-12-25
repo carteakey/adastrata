@@ -3165,7 +3165,10 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
         return -1.0;
     }
     std::memset(h, 0, kBytes);   // fault the pages in before timing
-    cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);   // warmup: context up, copy engine primed
+    // Wake PCIe ASPM out of Gen1 (~3.4 GB/s) into Gen4 (~25 GB/s) before timing bursts; a single warmup
+    // copy can leave all 4 timed bursts straddling the Gen1->Gen4 transition on idle desktop cards.
+    for (int w = 0; w < 4; ++w) cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
+    (void) cudaDeviceSynchronize();
     float ms[kBursts] = {};
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     // Windows HIP: the events do not bracket the copies there (an RX 6800 read 3,300-26,000 GB/s, so every link kept

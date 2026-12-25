@@ -235,6 +235,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (gguf.tensors().size() == 1 && gguf.tensors().front().name == "per_layer_token_embd.weight") continue;
             for (const auto& tensor : gguf.tensors())
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
@@ -269,6 +270,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         };
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (gguf.tensors().size() == 1 && gguf.tensors().front().name == "per_layer_token_embd.weight") continue;
             for (const auto& tensor : gguf.tensors()) {
                 // STRATA_HC_Q8: `load` copies the GGUF's Q8_0 hyper-connection rows of its layers (and the final mixer's)
                 // to the card, one cudaMalloc each, and the pack's bf16 rows get a Q8_0 copy below: priced as `load` makes them
@@ -485,6 +487,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         };
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (gguf.tensors().size() == 1 && gguf.tensors().front().name == "per_layer_token_embd.weight") continue;
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
