@@ -350,37 +350,72 @@ struct GpuVision {
     }
 
     bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
-        return fp32 ? encode_t<float>(chw, h, w, out, ms, err) : encode_t<bf16>(chw, h, w, out, ms, err);
+        // Isolated resident-GPU experiment from Strata 431060661.
+        const char* opt = std::getenv("NCX_VISION_RETRY");
+        const bool retry = opt && std::atoi(opt) == 1;
+        bool oom = false;
+        if (fp32) {
+            if (encode_t<float>(chw, h, w, out, ms, err, retry, oom)) return true;
+            if (!retry || !oom) return false;
+            err.clear();
+        }
+        return encode_t<bf16>(chw, h, w, out, ms, err, retry, oom);
     }
 
     template <typename T>
-    bool encode_t(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
+    bool encode_t(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err, bool retry, bool& oom) {
         VCK(cudaSetDevice(dev));
         const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144;
         const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
         const float eps = 1e-5f;
         const size_t E = sizeof(T);
-        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB
+        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB (and shrink down to 1 head on OOM)
         const size_t nn = (size_t)n * n;
         int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
         while (16 % hc) --hc;
-        size_t off = 0;
-        auto take = [&](size_t b) {
-            size_t o = off;
-            off += (b + 255) / 256 * 256;
-            return o;
-        };
+        size_t off = 0, o_img = 0, o_pt = 0, o_hid = 0, o_xn = 0, o_q = 0, o_k = 0, o_v = 0, o_ao = 0, o_a = 0, o_b = 0,
+               o_s = 0, o_p = 0, o_unf = 0, o_mg = 0, o_ai = 0, o_yo = 0, o_ob = 0;
         const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
-        const size_t o_img = take((size_t)3 * h * w * 4), o_pt = take((size_t)n * 588 * E), o_hid = take(nd), o_xn = take(nd),
-                     o_q = take(nd), o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_a = take(nf), o_b = take(nf),
-                     o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
-                     o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
-                     o_ob = take((size_t)nt * 3072 * 2);
+        auto compute_layout = [&](int cur_hc) {
+            off = 0;
+            auto take = [&](size_t b) {
+                size_t o = off;
+                off += (b + 255) / 256 * 256;
+                return o;
+            };
+            o_img = take((size_t)3 * h * w * 4); o_pt = take((size_t)n * 588 * E); o_hid = take(nd); o_xn = take(nd);
+            o_q = take(nd); o_k = take(nd); o_v = take(nd); o_ao = take(nd); o_a = take(nf); o_b = take(nf);
+            o_s = take(nn * cur_hc * 4); o_p = take(nn * cur_hc * E); o_unf = take((size_t)nt * 4 * D * E);
+            o_mg = take((size_t)nt * D * E); o_ai = take((size_t)nt * 3072 * E); o_yo = take((size_t)nt * 3072 * E);
+            o_ob = take((size_t)nt * 3072 * 2);
+        };
+        compute_layout(hc);
         if (off > act_bytes) {
             if (act) cudaFree(act);
             act = nullptr;
             act_bytes = 0;
-            VCK(cudaMalloc(&act, off));
+            auto allocate = [&]() {
+                if (retry) {
+                    size_t avail = 0, total = 0;
+                    cudaMemGetInfo(&avail, &total);
+                    std::fprintf(stderr, "[vision-retry] bytes/element=%zu heads=%d need=%zu free=%zu\n", E, hc, off, avail);
+                }
+                return cudaMalloc(&act, off);
+            };
+            cudaError_t me = allocate();
+            while (retry && me == cudaErrorMemoryAllocation && hc > 1) {
+                (void)cudaGetLastError();
+                hc /= 2;
+                while (hc > 1 && (16 % hc)) --hc;
+                compute_layout(hc);
+                me = allocate();
+            }
+            if (me != cudaSuccess) {
+                oom = me == cudaErrorMemoryAllocation;
+                (void)cudaGetLastError();
+                err = std::string("CUDA: ") + cudaGetErrorString(me) + " at cudaMalloc(&act, off)";
+                return false;
+            }
             act_bytes = off;
         }
         uint8_t* base = (uint8_t*)act;

@@ -10,6 +10,7 @@
     "nemochonk_vision"
   ],
   "experiments": {
+    "resident-retry": {"NCX_VISION_RETRY": "1"},
     "memory": {
       "NCX_TMAX": "512",
       "NCX_SCRATCH_MAX": "64"
