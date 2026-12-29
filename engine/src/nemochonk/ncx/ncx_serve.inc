@@ -150,18 +150,100 @@ static size_t ncx_mtp_ring_bytes(const Engine& e) {
     return (size_t)e.mtp.W_mtp * ((size_t)ATT_HD * 2 + 8);
 }
 
+// Selects eligible checkpoints to retain when parking a conversation of length `len`.
+// When `max_park_ckpts <= 0`, retains all eligible checkpoints (legacy behavior).
+// When `max_park_ckpts > 0`, prioritizes: (1) exact end checkpoint (`len`),
+// (2) prompt boundary checkpoint: prefers pre_tail before trailing `[THINK]` (34) / `[/THINK]` (35)
+//     at `eff_prompt` (matching ncx_serve.inc pre_tail stripping) so stripped follow-ups still hit,
+//     else latest checkpoint <= `eff_prompt`,
+// (3) newest remaining eligible checkpoints. Sets `has_end_out` when an exact `len` checkpoint exists.
+static std::vector<size_t> ncx_select_park_ckpts(const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
+                                                 const std::vector<NcxCkpt>& cks, int len, int prompt_len,
+                                                 int max_park_ckpts, bool& has_end_out) {
+    std::vector<size_t> elig;
+    has_end_out = false;
+    size_t end_idx = cks.size();
+    for (size_t i = 0; i < cks.size(); ++i) {
+        const auto& c = cks[i];
+        if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
+        if (ncx_lcp(c.toks, live, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
+        elig.push_back(i);
+        if (c.toks.size() == (size_t)len) {
+            has_end_out = true;
+            end_idx = i;
+        }
+    }
+    if (max_park_ckpts <= 0) return elig;
+    const size_t cap = (size_t)max_park_ckpts;
+    std::vector<char> keep(cks.size(), 0);
+    std::vector<size_t> out;
+    out.reserve(std::min(elig.size(), cap));
+    // Reserve 1 slot for the synthesized end checkpoint when no exact `len` checkpoint exists yet.
+    const size_t keep_budget = has_end_out ? cap : (cap > 1 ? cap - 1 : 0);
+    if (has_end_out && out.size() < keep_budget) {
+        keep[end_idx] = 1;
+        out.push_back(end_idx);
+    }
+    const size_t eff_prompt = (prompt_len > 0 && (size_t)prompt_len <= (size_t)len) ? (size_t)prompt_len : (size_t)len;
+    size_t prompt_match = eff_prompt;
+    if (eff_prompt >= 18 && eff_prompt <= live.size()) {
+        size_t pt = eff_prompt;
+        if (pt > 0 && live[pt - 1] == 35) --pt;
+        if (pt > 0 && live[pt - 1] == 34) --pt;
+        if (pt < eff_prompt && pt >= 16) prompt_match = pt;
+    }
+    if (out.size() < keep_budget) {
+        size_t prompt_idx = cks.size();
+        if (prompt_match < eff_prompt && prompt_match < (size_t)len) {
+            for (size_t i : elig) {
+                if (!keep[i] && cks[i].toks.size() == prompt_match) {
+                    prompt_idx = i;
+                    break;
+                }
+            }
+        }
+        if (prompt_idx == cks.size()) {
+            size_t prompt_best_len = 0;
+            for (size_t i : elig) {
+                if (keep[i]) continue;
+                const size_t clen = cks[i].toks.size();
+                if (clen < (size_t)len && clen <= eff_prompt && clen > prompt_best_len) {
+                    prompt_best_len = clen;
+                    prompt_idx = i;
+                }
+            }
+        }
+        if (prompt_idx < cks.size()) {
+            keep[prompt_idx] = 1;
+            out.push_back(prompt_idx);
+        }
+    }
+    if (out.size() < keep_budget) {
+        std::vector<size_t> rest;
+        for (size_t i : elig) if (!keep[i]) rest.push_back(i);
+        std::stable_sort(rest.begin(), rest.end(), [&](size_t a, size_t b) {
+            return cks[a].toks.size() > cks[b].toks.size();
+        });
+        for (size_t i : rest) {
+            if (out.size() >= keep_budget) break;
+            keep[i] = 1;
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
 static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
-                                  const std::vector<NcxCkpt>& cks) {
+                                  const std::vector<NcxCkpt>& cks, int prompt_len = 0, int max_park_ckpts = 0) {
     size_t n_dsa = 0;
     for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
     size_t bytes = n_dsa * ncx_dsa_kv_layer_bytes(e, len) + (size_t)len * sizeof(int);
     bool has_end = false;
     bool need_mtp = false;
-    for (const auto& c : cks) {
-        if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
-        if (ncx_lcp(c.toks, live, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
+    const std::vector<size_t> sel = ncx_select_park_ckpts(live, live_imgs, cks, len, prompt_len, max_park_ckpts, has_end);
+    for (size_t idx : sel) {
+        const auto& c = cks[idx];
         bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
-        if (c.toks.size() == (size_t)len) has_end = true;
         if (c.mtp_ok) need_mtp = true;
     }
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1;
@@ -174,19 +256,16 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
 }
 
 static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
-                          const std::vector<NcxCkpt>& cks) {
+                          const std::vector<NcxCkpt>& cks, int prompt_len = 0, int max_park_ckpts = 0) {
     const int len = e.pos;
     p.saved_len = len;
     p.toks.assign(live.begin(), live.begin() + len);
     p.imgs = live_imgs;
     p.ckpts.clear();
     bool has_end = false;
-    for (const auto& c : cks) {
-        if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
-        if (ncx_lcp(c.toks, p.toks, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
-        p.ckpts.push_back(c);
-        if (c.toks.size() == (size_t)len) has_end = true;
-    }
+    const std::vector<size_t> sel = ncx_select_park_ckpts(p.toks, live_imgs, cks, len, prompt_len, max_park_ckpts, has_end);
+    p.ckpts.reserve(sel.size() + (has_end ? 0 : 1));
+    for (size_t idx : sel) p.ckpts.push_back(cks[idx]);
     if (!has_end) {
         NcxCkpt end_c;
         end_c.toks = p.toks;
@@ -467,7 +546,8 @@ static std::string ncx_pct_decode(const std::string& s) {
 }
 
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
+                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024,
+                         int conv_cache_ckpts = 0) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
     struct Q {
         std::mutex mu;
@@ -500,8 +580,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     if (conv_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
         conv_min_tokens = std::max(16, conv_min_tokens);
-        std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
-                     conv_cache_mib, conv_cache_slots, conv_min_tokens);
+        if (conv_cache_ckpts < 0) conv_cache_ckpts = 0;
+        if (conv_cache_ckpts > 0)
+            std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens, max %d ckpts/conv)\n",
+                         conv_cache_mib, conv_cache_slots, conv_min_tokens, conv_cache_ckpts);
+        else
+            std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
+                         conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
@@ -575,7 +660,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 ++i;
             }
         }
-        const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks);
+        const int eff_prompt_len = (live_prompt_len > 0 && (size_t)live_prompt_len <= len) ? live_prompt_len : (int)len;
+        const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks, eff_prompt_len, conv_cache_ckpts);
         if (need > conv_cache_bytes) return;
         while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
             size_t victim = parked.size();
@@ -590,8 +676,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double tp0 = now_s();
         std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
-        ncx_park_save(e, *p, live, cur_imgs, cks);
-        p->prompt_len = (live_prompt_len > 0 && (size_t)live_prompt_len <= len) ? live_prompt_len : (int)len;
+        ncx_park_save(e, *p, live, cur_imgs, cks, eff_prompt_len, conv_cache_ckpts);
+        p->prompt_len = eff_prompt_len;
         p->used = ++park_clock;
         const size_t pb = p->total_bytes();
         const size_t n_ck = p->ckpts.size();
