@@ -7,6 +7,8 @@ folding in (see [Consolidation](#consolidation)).
 
 The develop branch builds three engines. Each model keeps its own deployment and rollback path.
 
+The [maintenance plan](docs/ADA_MAINTENANCE.md) explains the project name, upstream tracking, skill changes and release process.
+
 See the [fix inventory](docs/ADA_FIXES.md) for each patch, when it applies, the measured results and rollback instructions.
 
 | binary | engine | model | role in L3MS |
