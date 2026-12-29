@@ -87,6 +87,7 @@ Use the [archive instructions](../README.md#archived-branches) to recover a tag 
 | `archive/2026-12-29/local/poly16-force-block-draft` | Rejected | PolyStrata `poly.16-rc.2` trial (`21acc31d9`); failed to boot on 12 GB (`--vram-pool` sizing) |
 | `archive/2026-12-29/local/v0.2.32-external-ple` | Rejected | Strata `v0.2.32` (`0.1.81`) trial (`c902512a6`); -30% decode and +5 GB host RAM on Qwen3.8 |
 | `archive/2026-12-29/local/v0.1.30-thp` | Superseded | Earlier v0.1.30 huge-page test (`69171c0db`) |
+| `cand/2026-12-29/ncx-vision-retry` | Not carried (resident GPU) | Strata `431060661` allocation-only port `7499489cf`. The 1288 × 728 image still failed after six attempts. One BF16 head needed 415.7 MiB with 279.4 MiB free. Keep daily borrowed vision. Revisit with more resident headroom. Evidence in `logs/results/ncx-vision-retry-20261229/`. |
 | `cand/2026-12-29/ncx-kv-stream` | Not carried (128K `q8_0`) | Opt-in port of Strata `48e66ea35` (`--kv-resident 8192`, `cc31959af`). Measured 2026-12-29 (`logs/results/ncx-kv-stream-20261229/`): 78.28 tok/s vs 78.89/78.17 controls, 14/14 hashes exact, 313 vs 151–167 MiB min free VRAM, but -35 hot slots (2,815 vs 2,850) and +31% slower 18K prefill (12.27 s vs 9.27/9.44 s) due to PCIe contention vs stock elastic KV. Revisit only for >128K or BF16 KV. |
 
 When refreshing an engine, compare its source against the relevant row. Verify the behavior before dropping a patch. Record the replacement commit, activation settings and test result here.
