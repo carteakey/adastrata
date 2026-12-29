@@ -61,9 +61,9 @@ Both patched probes initially measured 3.3 GB/s. This confirms recovery from a c
 The L3MS integration report at local commit `99e0f97` is under `logs/results/adastrata-integration-20261229/`. The memory trial is under `logs/results/nemo-4070-20261229/`. These reports describe the tested 4070 installation.
 
 - **Qwen3.8** recalled the key at 19,803 tokens. The candidate averaged 71.96 tokens/s. Live controls ranged from 57.65 to 73.14, so speed remains inconclusive.
-- **Inkling** recalled the key at 20,697 tokens. The isolated GPU probe verified the retry. Simulated tests covered a warm link, delayed wakeup, timeout and transfer failure.
+- **Inkling** recalled the key at 20,697 tokens. The isolated GPU probe verified the retry. Simulated tests covered a warm link, delayed wakeup, timeout and transfer failure. **Full-vocabulary quality gate passed (2026-12-29, `logs/results/inkling-adastrata-qualify-20261229/`):** `poly_logits_dump` (`--loop-bf16`, `1,024` positions across 4 chunks, 200,058 vocab) measured `develop` (`4385774e8`) at KLD `0.002713` / `0.003704` (`98.15%` / `98.24%` top-1, `70.70%` / `70.51%` next-token), inside the live `polystrata-lean` noise floor (`0.004202` KLD, `98.24%` top-1, `70.51%` next-token).
 - **NemoChonk** averaged 78.66 tokens/s between controls at 78.81 and 78.58. All 14 response hashes matched. The GPU encoder returned finite values for 1,196 image tokens. Both STOP tests used CPU vision, and each follow-up reproduced the eight reference tokens. GPU cancellation still needs its own check.
-- **Quality** matched the served NemoChonk top token at all 4,094 scored positions and the recorded top-64 log probabilities. Full-vocabulary divergence, individual ablations and per-model release checks remain open. Keep the current serving binaries until each candidate qualifies.
+- **Quality** matched the served NemoChonk top token at all 4,094 scored positions and the recorded top-64 log probabilities. Inkling's full-vocabulary quality gate is closed; Qwen3.8 and NemoChonk full-vocabulary divergence, individual NemoChonk ablations, and per-model release checks remain open. Keep the current serving binaries until each candidate qualifies.
 
 ## Rollback and archives
 
