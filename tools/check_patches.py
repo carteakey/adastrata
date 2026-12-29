@@ -212,7 +212,10 @@ def run_checks(root: Path, head: str = "HEAD") -> list[dict[str, object]]:
             [
                 ("engine/src/nemochonk/CMakeLists.txt present", bool(ncx_cmake)),
                 ("AVX-VNNI CPU IQ dispatch", "vnni" in ncx_cpu.lower() or "__AVXVNNI__" in ncx_cpu),
-                ("GPU IQ kernels present", bool(ncx_iq)),
+                ("W2 zero-lane guard", "iq_lane_x_nonzero<CODE>" in ncx_iq),
+                ("W1 unrolled accumulator store", bool(re.search(
+                    r"#pragma unroll\s+for \(int n = 0; n < NT; \+\+n\).{0,250}acc\[n\]",
+                    ncx_iq, re.S))),
             ],
             strata_ref,
             strata_ok,
@@ -226,7 +229,7 @@ def run_checks(root: Path, head: str = "HEAD") -> list[dict[str, object]]:
         evaluate_patch(
             "ncx-pcie-wakeup-retry",
             "strata-nemochonk (NemoChonk)",
-            [("ncx_main.cu PCIe retry present", "1500" in ncx_main or "retry" in ncx_main.lower())],
+            [("ncx_main.cu PCIe retry present", "now_s() - probe_t0 < 1.5" in ncx_main and "best_gbs < acfg.cpu_off_link_gbs" in ncx_main)],
             strata_ref,
             strata_ok,
             ("possible-replacement", "upstream ncx_main.cu shows wakeup/retry logic; verify cold-link behavior")
@@ -244,6 +247,8 @@ def run_checks(root: Path, head: str = "HEAD") -> list[dict[str, object]]:
                 ("NCX_IMG_CACHE_MIB in ncx_serve.inc", "NCX_IMG_CACHE_MIB" in ncx_serve),
                 ("NCX_IMG_PP in ncx_serve.inc", "NCX_IMG_PP" in ncx_serve),
                 ("NCX_IMG_SUPER in ncx_serve.inc", "NCX_IMG_SUPER" in ncx_serve),
+                ("image STOP and cursor recovery", "if (stop_req()) break;" in ncx_serve
+                 and "e.img_next = saved_img_next;" in ncx_serve),
             ],
             strata_ref,
             strata_ok,

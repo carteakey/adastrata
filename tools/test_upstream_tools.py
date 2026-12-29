@@ -1,9 +1,50 @@
 """Unit tests for upstream audit and patch-coverage helpers."""
 
+import json
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 import audit_upstream
 import check_patches
+
+
+class SyncTests(unittest.TestCase):
+    def test_fresh_fetch_offline_and_failed_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "fork"
+            upstream = Path(tmp) / "source"
+            for repo in (root, upstream):
+                subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+            git = ["git", "-C", str(upstream)]
+            subprocess.run(git + ["-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                  "commit", "-qm", "fixture", "--allow-empty"], check=True)
+            tip = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(git + ["tag", "v1"], check=True)
+            tools = root / "tools"
+            tools.mkdir()
+            script = tools / "sync-upstream.sh"
+            shutil.copy(Path(__file__).with_name(script.name), script)
+            cfg = {"remote": "test-source", "branch": "main", "ref": "test-source/main",
+                   "url": str(upstream), "baseline": tip, "components": ["test"],
+                   "baseline_label": "test", "tag_pattern": "v*"}
+            (tools / "upstream-baselines.json").write_text(json.dumps({"upstreams": {"test": cfg}}))
+
+            def sync(*args):
+                return subprocess.run(["bash", script, "--json", *args], capture_output=True, text=True)
+
+            self.assertNotEqual(sync("--no-fetch").returncode, 0)
+            result = sync()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            row = json.loads(result.stdout)["upstreams"]["test"]
+            self.assertEqual(row["tip"]["sha"], tip)
+            self.assertEqual(row["latest_tags"], ["v1"])
+            self.assertEqual(subprocess.check_output(["git", "-C", root, "tag"]), b"")
+            upstream.rename(Path(tmp) / "offline")
+            self.assertEqual(sync("--no-fetch").returncode, 0)
+            self.assertNotEqual(sync().returncode, 0)
 
 
 class AuditUpstreamTests(unittest.TestCase):

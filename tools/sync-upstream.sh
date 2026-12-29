@@ -30,26 +30,7 @@ done
 
 cd "$ROOT"
 
-ensure_remote() {
-  local name="$1" url="$2"
-  if ! git remote get-url "$name" >/dev/null 2>&1; then
-    git remote add "$name" "$url"
-  fi
-}
-
-if [[ "$NO_FETCH" -eq 0 ]]; then
-  while IFS=$'\t' read -r remote url branch; do
-    ensure_remote "$remote" "$url"
-    git fetch --no-write-fetch-head --tags -q "$remote" "$branch"
-  done < <(python3 -c '
-import json, sys
-data = json.load(open(sys.argv[1]))
-for item in data["upstreams"].values():
-    print(f"{item[\"remote\"]}\t{item[\"url\"]}\t{item[\"branch\"]}")
-' "$BASELINES")
-fi
-
-python3 - "$ROOT" "$BASELINES" "$JSON_OUT" <<'PY'
+python3 - "$ROOT" "$BASELINES" "$JSON_OUT" "$NO_FETCH" <<'PY'
 import json
 import subprocess
 import sys
@@ -58,6 +39,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 baselines = json.loads(Path(sys.argv[2]).read_text())
 json_out = sys.argv[3] == "1"
+offline = sys.argv[4] == "1"
 
 
 def git(*args):
@@ -69,6 +51,20 @@ def git(*args):
     if p.returncode != 0:
         return None
     return p.stdout.strip()
+
+
+def fetch(cfg):
+    remote, url, branch = cfg["remote"], cfg["url"], cfg["branch"]
+    if git("remote", "get-url", remote) is None:
+        subprocess.run(["git", "remote", "add", remote, url], check=True)
+    if git("remote", "get-url", remote) != url:
+        sys.exit(f"Unexpected URL for {remote}. Check tools/upstream-baselines.json and git remote -v.")
+    # Keep release tags separate from local rollback tags and other upstreams.
+    subprocess.run([
+        "git", "fetch", "--atomic", "--no-write-fetch-head", "--no-tags", "-q",
+        remote, f"refs/heads/{branch}:refs/remotes/{remote}/{branch}",
+        f"refs/tags/v*:refs/adastrata/releases/{remote}/v*",
+    ], check=True)
 
 
 def commit_info(rev):
@@ -86,16 +82,21 @@ report = {
 }
 
 for key, cfg in baselines["upstreams"].items():
+    if not offline:
+        fetch(cfg)
     ref = cfg["ref"]
     base = cfg["baseline"]
     tip = commit_info(ref)
     base_info = commit_info(base)
-    ahead = None
-    if tip and base_info:
-        cnt = git("rev-list", "--count", f"{base}..{ref}")
-        ahead = int(cnt) if cnt is not None and cnt.isdigit() else None
-    tags_raw = git("tag", "-l", cfg["tag_pattern"], "--sort=-v:refname") or ""
-    tags = [t for t in tags_raw.splitlines() if t]
+    if not tip or not base_info:
+        sys.exit(f"Missing {ref} or baseline {base}. Run tools/sync-upstream.sh with network access.")
+    if git("merge-base", "--is-ancestor", base, ref) is None:
+        sys.exit(f"Baseline {base} is not an ancestor of {ref}. Review the pinned history.")
+    ahead = int(git("rev-list", "--count", f"{base}..{ref}"))
+    prefix = f"refs/adastrata/releases/{cfg['remote']}/"
+    tags_raw = git("for-each-ref", "--sort=-v:refname", "--format=%(refname)",
+                   prefix + cfg["tag_pattern"]) or ""
+    tags = [t[len(prefix):] for t in tags_raw.splitlines()]
     if key == "strata":
         tags = [t for t in tags if "poly" not in t]
     report["upstreams"][key] = {

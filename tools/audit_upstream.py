@@ -206,7 +206,7 @@ def extract_new_env_switches(root: Path, base: str, ref: str, paths: list[str]) 
             text=True,
         )
         if p.returncode not in (0, 1):
-            return set()
+            raise RuntimeError(p.stderr.strip() or f"git grep failed for {rev}")
         found: set[str] = set()
         for ln in p.stdout.splitlines():
             for match in re.findall(r'"((?:STRATA|NCX)_[A-Z0-9_]{2,})"', ln):
@@ -229,6 +229,10 @@ def audit_source(
     base = since_override or str(cfg["baseline"])
     ref = str(cfg["ref"])
 
+    if since_override and since_override.startswith("v") and "/" not in since_override:
+        tag = f"refs/adastrata/releases/{cfg['remote']}/{since_override}"
+        base = _git(root, "rev-parse", "--verify", tag + "^{commit}").strip()
+
     raw = _git(
         root,
         "log",
@@ -241,7 +245,6 @@ def audit_source(
     parsed = parse_git_log(raw)
     scored = [classify_commit(source, sha, date, subj, files) for sha, date, subj, files in parsed]
     relevant = [c for c in scored if not c["noise"]]
-    relevant.sort(key=lambda c: (-int(c["score"]), str(c["date"])), reverse=False)
     # Sort descending by score, then descending by date
     relevant.sort(key=lambda c: (int(c["score"]), str(c["date"])), reverse=True)
 
@@ -260,7 +263,7 @@ def audit_source(
         "ref": ref,
         "components": cfg["components"],
         "baseline": base_short,
-        "baseline_label": cfg["baseline_label"],
+        "baseline_label": since_override or cfg["baseline_label"],
         "tip": tip_short,
         "total_non_merge_commits": len(parsed),
         "relevant_count": len(relevant),
