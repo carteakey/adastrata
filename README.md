@@ -26,9 +26,18 @@ Base: PolyStrata `v0.2.20-poly.12` (upstream `main`, pruned re-slice, `strata` c
 - **`carteakey/strata-lean` is archived.** `vendor/strata-lean` (`0.1.45`) stays on disk in l3ms as the
   archived fallback and bench reference, with its 18 local commits preserved on branch `strata-lean` and
   tag `strata-lean-v0145-archive`.
-- **develop** starts at `polystrata-lean` (`d0dfb7d29`, PolyStrata `3649b66fa`). Keep that branch and existing ncx branches for rollback. Reserve main for qualified builds.
-- **NemoChonk** comes from [ncx-0244](https://github.com/carteakey/adastrata/commit/3f4f6c064) (Strata v0.2.44, `464a7bde8`). The Linux CUDA target reuses stb and zstd-dec. Its newer headers and quantization sources stay under [compat](engine/src/nemochonk/compat) with a separate CMake project. Keep the paired ncx Python control package. The separate [image patch](https://github.com/carteakey/adastrata/commit/5a3b8b8c8) adds cancellation checks and optional batching (`NCX_IMG_SUPER=1`). The two-slot experiment stays on `bench-ncx-11742`.
+- **develop** starts at `polystrata-lean` (`d0dfb7d29`, PolyStrata `3649b66fa`). Keep the default branch for rollback. Reserve main for qualified builds.
+- **NemoChonk** comes from [ncx-0244](https://github.com/carteakey/adastrata/commit/3f4f6c064) (Strata v0.2.44, `464a7bde8`). The Linux CUDA target reuses stb and zstd-dec. Its newer headers and quantization sources stay under [compat](engine/src/nemochonk/compat) with a separate CMake project. Keep the paired ncx Python control package. The separate [image patch](https://github.com/carteakey/adastrata/commit/5a3b8b8c8) adds cancellation checks and optional batching (`NCX_IMG_SUPER=1`). The two-slot experiment is archived as `archive/2026-12-29/bench-ncx-11742`.
 - **Qwen4 and Glimmer** still require their external engine and control packages. The measurements below predate integration.
+
+### Archived branches
+
+Only `develop` and `polystrata-lean` remain active. All ten retired branch tips are [tagged](https://github.com/carteakey/adastrata/tags) under `archive/2026-12-29/<old-branch>`, including the five `local/` experiments. The daily vision source is `archive/2026-12-29/ncx-0244`. The additional `archive/2026-12-29/ncx-0242-topk` tag pins the exact text fallback.
+
+```bash
+git fetch origin 'refs/tags/archive/2026-12-29/*:refs/tags/archive/2026-12-29/*'
+git worktree add --detach ../ncx-rollback refs/tags/archive/2026-12-29/ncx-0244
+```
 
 ## RTX 4070 profiles
 
