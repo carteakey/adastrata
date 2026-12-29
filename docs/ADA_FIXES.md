@@ -45,7 +45,7 @@ Both patched probes initially measured 3.3 GB/s. This confirms recovery from a c
 | [`f8c7d5c8a`](https://github.com/carteakey/adastrata/commit/f8c7d5c8ae429b7ca34c00c2cbc3fcd9843b817f) | The [ncx link probe](../engine/src/nemochonk/ncx/ncx_main.cu) retries during PCIe wakeup before deciding whether to use CPU experts. | Uses the architecture's CPU offload cutoff and a 1.5 second retry budget. It has its own policy, separate from Inkling's 20 GB/s threshold. |
 | [`3f4f6c064`](https://github.com/carteakey/adastrata/commit/3f4f6c0646f56ebc2471355a9664f97252bed416) | [Vision serving](../engine/src/nemochonk/ncx/ncx_serve.inc) can borrow GPU memory, cache image embeddings, use fast image prefill and keep DMTP-5 drafting on image turns. It clears image state if the KV cache cannot grow. | `NCX_VISION_BORROW=0`, `NCX_IMG_CACHE_MIB=0` and `NCX_IMG_PP=0` independently disable borrowing, caching and fast image prefill. |
 | [`d65c59f33`](https://github.com/carteakey/adastrata/commit/d65c59f33e5fc80897f52490a490fc40d3ffc171) from [`5a3b8b8c8`](https://github.com/carteakey/adastrata/commit/5a3b8b8c850b10e4cdcb0ed6721fdb2a77a640c0) | Checks STOP between images, cleans up prefill state and restores the image cursor if a batch is interrupted. | Cancellation handling is active. Image super-batching requires `NCX_IMG_SUPER=1`, enabled `NCX_IMG_PP` and `NCX_SERVE_SUPER`, and a prefill longer than the chunk limit. It stayed off in the integration tests. |
-| Night-shift `44a6106` (L3MS `0eea954`) | Opt-in conversation-cache checkpoint retention cap (`--conversation-cache-ckpts N` / `NCX_CONV_CACHE_CKPTS=N`) in `ncx_main.cu` and `ncx_serve.inc`. | Strictly opt-in (default `0` preserves original `ncx-0244` behavior and untouched `ncx_park_restore()`). Offline C++ tests (5/5) and `sm_89` CUDA build + IQ self-test passed; GPU A/B under concurrent agent chats and quality gate remain open before changing defaults. |
+| [`7bde81d64`](https://github.com/carteakey/adastrata/commit/7bde81d64) (from L3MS `0eea954` / night-shift `44a6106`) | Opt-in conversation-cache checkpoint retention cap (`--conversation-cache-ckpts N` / `NCX_CONV_CACHE_CKPTS=N`) in `ncx_main.cu` and `ncx_serve.inc`. | Strictly opt-in (default `0` preserves original `ncx-0244` behavior and untouched `ncx_park_restore()`). Offline C++ tests (5/5) and `sm_89` CUDA build + IQ self-test passed; GPU A/B under concurrent agent chats and quality gate remain open before changing defaults. |
 
 **Required control package.** The tool-result image marker fix [`dc2dbe2d1`](https://github.com/carteakey/adastrata/commit/dc2dbe2d1e460ab3f66fc36e41db544b6c3e411f) changes the Python dialect and chat template. It lives in the archived `ncx-0244` control package. The CUDA import does not include those files. Keep the matching control, template and tokenizer with the engine.
 
@@ -69,11 +69,17 @@ The L3MS integration report at local commit `99e0f97` is under `logs/results/ada
 
 Use the [archive instructions](../README.md#archived-branches) to recover a tag in a separate worktree. Restore the previous executable, Python control and serving JSON together. Preserve the original expert profile.
 
-| Tag suffix under `archive/2026-12-29/` | What it preserves |
-|---|---|
-| `ncx-0244`, `ncx-0242-topk`, `ncx` | Daily vision build, exact text fallback and older vision line |
-| `ncx-0244-11861`, `bench-ncx-11742` | Source of the image patch and the separate two-slot experiment. The latter lost prefix reuse and stayed out of develop. |
-| `nemochonk-engine`, `local/nc-iq3s-fast-cpu`, `local/nc-mxfp4-cand` | Earlier engine import, CPU IQ work and MXFP4 experiments |
-| `local/poly16-force-block-draft`, `local/v0.1.30-thp`, `local/v0.2.32-external-ple` | Earlier drafting, huge-page and external PLE ports |
+| Tag | Status | What it preserves |
+|---|---|---|
+| `archive/2026-12-29/ncx-0244` | In `develop` (rollback tag) | Daily vision build (`3f4f6c064`); source imported into `develop` |
+| `archive/2026-12-29/ncx-0244-11861` | In `develop` (rollback tag) | Image `STOP` cancellation and opt-in `NCX_IMG_SUPER=1` (`5a3b8b8c8`), ported as `d65c59f33` |
+| `archive/2026-12-29/local/nc-iq3s-fast-cpu` | In `develop` (rollback tag) | AVX-VNNI CPU IQ and W1/W2 GPU IQ paths (`a517c25b4`), carried via `ncx-0244` |
+| `archive/2026-12-29/ncx-0242-topk`, `ncx` | Rollback only | Exact served text fallback (`533453778`) and older v0.2.42 vision line (`31c271293`) |
+| `archive/2026-12-29/bench-ncx-11742` | Rejected | Two-slot experiment (`3632e8432`); lost prefix reuse and stayed out of `develop` |
+| `archive/2026-12-29/nemochonk-engine`, `local/nc-mxfp4-cand` | Superseded | Earlier `nc_*` MXFP4 engine import (`688ffeeb1`) and Dec 18–20 MXFP4 experiments (`69a23afa3`) |
+| `archive/2026-12-29/local/poly16-force-block-draft` | Rejected | PolyStrata `poly.16-rc.2` trial (`21acc31d9`); failed to boot on 12 GB (`--vram-pool` sizing) |
+| `archive/2026-12-29/local/v0.2.32-external-ple` | Rejected | Strata `v0.2.32` (`0.1.81`) trial (`c902512a6`); -30% decode and +5 GB host RAM on Qwen3.8 |
+| `archive/2026-12-29/local/v0.1.30-thp` | Superseded | Earlier v0.1.30 huge-page test (`69171c0db`) |
+| `cand/2026-12-29/ncx-kv-stream` | Not carried (128K `q8_0`) | Opt-in port of Strata `48e66ea35` (`--kv-resident 8192`, `cc31959af`). Measured 2026-12-29 (`logs/results/ncx-kv-stream-20261229/`): 78.28 tok/s vs 78.89/78.17 controls, 14/14 hashes exact, 313 vs 151–167 MiB min free VRAM, but -35 hot slots (2,815 vs 2,850) and +31% slower 18K prefill (12.27 s vs 9.27/9.44 s) due to PCIe contention vs stock elastic KV. Revisit only for >128K or BF16 KV. |
 
 When refreshing an engine, compare its source against the relevant row. Verify the behavior before dropping a patch. Record the replacement commit, activation settings and test result here.
