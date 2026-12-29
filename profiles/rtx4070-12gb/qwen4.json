@@ -1,0 +1,13 @@
+{
+  "model_name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+  "executable": "strata",
+  "target": null,
+  "forbidden_args": [
+    "--pcie-frac"
+  ],
+  "forbidden_env": [
+    "STRATA_NV8211",
+    "STRATA_PCIE_FAST_LINK"
+  ],
+  "package": "q4_lite/engine/0.1.97-"
+}

@@ -5,12 +5,13 @@ The consolidated Ada Lovelace fork for L3MS, pinned to one box: **RTX 4070 12 GB
 name for now): the repo was renamed when `carteakey/strata-lean` was archived and the NemoChonk work began
 folding in (see [Consolidation](#consolidation)).
 
-One tree currently builds both served engines:
+The develop branch builds three engines. Each model keeps its own deployment and rollback path.
 
 | binary | engine | model | role in L3MS |
 | :--- | :--- | :--- | :--- |
 | `build/strata` | `strata 0.1.66` | Qwen3.8-Flash-Next (Unsloth `UD-IQ2_XS` + external `Q8_0` PLE on NVMe) | `qwen38-flash-next-plat` (+ `-vision`, `-abliterated`, `-abliterated-vision`) |
 | `build/strata-poly` | PolyStrata poly engine | Inkling 2 Mini (`GSQ-RCO IQ3_S` + DFlash 2 `Q8_0`) | `inkling-2-mini` |
+| `build-ncx/strata-nemochonk` | ncx 0.1.96 | NemoChonk Nano 95B-A7B IQ3_S + vision | Integration candidate for `nemochonk-95b-a7b-iq3s-vision` |
 
 Upstream PolyStrata documentation (install, all platforms, all models, API, troubleshooting) lives in
 [`UPSTREAM_README.md`](UPSTREAM_README.md). Nothing below replaces it; this file only records what this
@@ -25,14 +26,22 @@ Base: PolyStrata `v0.2.20-poly.12` (upstream `main`, pruned re-slice, `strata` c
 - **`carteakey/strata-lean` is archived.** `vendor/strata-lean` (`0.1.45`) stays on disk in l3ms as the
   archived fallback and bench reference, with its 18 local commits preserved on branch `strata-lean` and
   tag `strata-lean-v0145-archive`.
-- **`strata-nemochonk` is the planned third binary.** The NemoChonk Nano 95B-A7B port (upstream Strata
-  PR #10138 plus local patches) folds into this tree until the PR lands cleanly upstream. That target is
-  **not in this tree yet**: every NemoChonk number below was measured in the l3ms candidate worktree
-  (`vendor/strata-nemochonk-cand`) and is labeled as such.
-- **The Qwen4-35B-A3B primary tier is not built from this fork.** It runs upstream Strata `0.1.81`
-  (`q4_lite`) binaries bundled in l3ms (`vendor/strata-q4-next`) with a calibrated `STRP` v1 expert
-  profile: 240.5 t/s greedy / 229.8 t/s sampled, 3,444 / 3,488 t/s pp8k/pp16k, 95.33% top-1 vs same-GGUF
-  llama.cpp f16 (`logs/results/qwen4-strp-20261216/`).
+- **develop** starts at `polystrata-lean` (`d0dfb7d29`, PolyStrata `3649b66fa`). Keep that branch and existing ncx branches for rollback. Reserve main for qualified builds.
+- **NemoChonk** comes from [ncx-0244](https://github.com/carteakey/adastrata/commit/3f4f6c064) (Strata v0.2.44, `464a7bde8`). The Linux CUDA target reuses stb and zstd-dec. Its newer headers and quantization sources stay under [compat](engine/src/nemochonk/compat) with a separate CMake project. Keep the paired ncx Python control package. The separate [image patch](https://github.com/carteakey/adastrata/commit/5a3b8b8c8) adds cancellation checks and optional batching (`NCX_IMG_SUPER=1`). The two-slot experiment stays on `bench-ncx-11742`.
+- **Qwen4 and Glimmer** still require their external engine and control packages. The measurements below predate integration.
+
+## RTX 4070 profiles
+
+[Common hardware](profiles/rtx4070-12gb/common.json) describes the build target. Each sibling JSON specifies the compatible model and engine, plus any required settings. Deployment paths, weights, controls and serving configuration remain local to the caller. The checker validates selected configuration fields. It does not inspect model weights or detect the host GPU.
+
+```bash
+python3 tools/ada_profile.py inkling "$CONTROL_JSON"
+python3 tools/ada_profile.py inkling "$CONTROL_JSON" --arm /tmp/inkling-before
+python3 tools/ada_profile.py inkling "$CONTROL_JSON" --arm /tmp/inkling-test --candidate
+python3 -m unittest discover -s tools -p test_ada_profile.py
+```
+
+Use a fresh directory for each arm. The tool copies the expert profile when present, writes engine.json with a separate log and leaves the input unchanged. Start the matching control with `--host 127.0.0.1 --port 18089` under a private router. Use `--candidate` only for qwen38, inkling or nemochonk. For an independent NemoChonk memory trial add `--experiment memory`. Keep it off during source comparisons. Check the control's environment too, since launcher overrides may change these settings.
 
 ## Measured on the RTX 4070 (12 GB)
 
@@ -119,17 +128,10 @@ decode (E-core/SMT oversubscription).
 
 ```bash
 export PATH="/opt/cuda/bin:$PATH"
-cmake -S engine -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=89 \
-  -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc \
-  -DSTRATA_ENABLE_CUDA=ON \
-  -DSTRATA_BUILD_POLY=ON \
-  -DSTRATA_BUILD_TESTS=OFF
-cmake --build build --target strata strata-poly -j6
+JOBS=4 NCX_BUILD_TESTS=ON tools/build-ada.sh
 ```
 
-`-j6` avoids `nvcc` OOM (`rc 139`) while a model is resident.
+Requires Linux x86-64, Ninja, CMake, a CUDA toolkit supporting sm_89 and a compatible C++20 host compiler. Omit NCX_BUILD_TESTS for production binaries. The optional targets are `build-ncx/ncx_cpu_expert_test` and `build-ncx/ncx_vision_test`.
 
 ## Policy
 

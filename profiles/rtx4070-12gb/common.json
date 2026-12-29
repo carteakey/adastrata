@@ -1,0 +1,5 @@
+{
+  "cuda_arch": 89,
+  "vram_mib": 12288,
+  "platform": "linux-x86_64"
+}

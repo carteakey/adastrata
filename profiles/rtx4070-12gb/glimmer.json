@@ -1,0 +1,6 @@
+{
+  "model_name": "muse-glimmer-1.5-30b",
+  "executable": "strata-glimmer",
+  "target": null,
+  "package": "engine-0.1.90/"
+}

@@ -1,0 +1,18 @@
+{
+  "model_name": "nemochonk-95b-a7b-iq3s-vision",
+  "executable": "strata-nemochonk",
+  "target": "build-ncx/strata-nemochonk",
+  "required_env": {
+    "NCX_SPEC_CPU": "0",
+    "NCX_SPEC_SAMPLED": "1"
+  },
+  "required_fields": [
+    "nemochonk_vision"
+  ],
+  "experiments": {
+    "memory": {
+      "NCX_TMAX": "512",
+      "NCX_SCRATCH_MAX": "64"
+    }
+  }
+}

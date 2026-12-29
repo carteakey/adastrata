@@ -1,0 +1,13 @@
+{
+  "model_name": "qwen3.8-flash-next-ud-iq2_xs-ple_q8",
+  "executable": "strata",
+  "target": "build/strata",
+  "required_args": [
+    "--ple-gguf",
+    "--native"
+  ],
+  "forbidden_args": [
+    "--no-mmap",
+    "--mlock"
+  ]
+}
