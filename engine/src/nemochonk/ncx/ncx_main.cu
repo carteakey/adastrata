@@ -6665,6 +6665,16 @@ int main(int argc, char** argv) {
             const int n = (int)ids.size();
             std::vector<int> tids((size_t)n * 64);
             std::vector<float> tvals((size_t)n * 64), tlse((size_t)n), tat((size_t)n * 64, 0.f);
+            const bool dump_full = std::getenv("NCX_GOLDEN_FULL_LOGITS") && std::atoi(std::getenv("NCX_GOLDEN_FULL_LOGITS")) != 0;
+            const int full_start = std::getenv("NCX_GOLDEN_FULL_START") ? std::atoi(std::getenv("NCX_GOLDEN_FULL_START")) : 2048;
+            const int full_count = std::getenv("NCX_GOLDEN_FULL_COUNT") ? std::atoi(std::getenv("NCX_GOLDEN_FULL_COUNT")) : 512;
+            const int full_end = std::min(n, full_start + std::max(0, full_count));
+            FILE* ffull = nullptr;
+            if (dump_full && full_start < full_end) {
+                std::string ffn = out + "/" + id + ".logits.f32";
+                ffull = std::fopen(ffn.c_str(), "wb");
+                if (!ffull) { std::fprintf(stderr, "cannot open %s\n", ffn.c_str()); return 1; }
+            }
             const int ppc = e.pp_begin(n, tmax);
             for (int o = 0; o < n; o += ppc) {
                 const int T = std::min(ppc, n - o);
@@ -6673,6 +6683,13 @@ int main(int argc, char** argv) {
                     const int m = std::min(e.logit_rows, T - r0);
                     e.logits(r0, m);
                     CK(cudaMemcpy(host.data(), e.d_logits, (size_t)m * VOCAB * 4, cudaMemcpyDeviceToHost));
+                    if (ffull) {
+                        for (int r = 0; r < m; ++r) {
+                            const int gi = o + r0 + r;
+                            if (gi >= full_start && gi < full_end)
+                                std::fwrite(host.data() + (size_t)r * VOCAB, 4, (size_t)VOCAB, ffull);
+                        }
+                    }
                     std::vector<std::thread> th;
                     const int nth = 16;
                     for (int t = 0; t < nth; ++t)
@@ -6687,6 +6704,7 @@ int main(int argc, char** argv) {
                     for (auto& x : th) x.join();
                 }
             }
+            if (ffull) std::fclose(ffull);
             std::string fn = out + "/" + id + ".bin";
             FILE* fo = std::fopen(fn.c_str(), "wb");
             std::fwrite(&n, 4, 1, fo);
