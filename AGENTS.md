@@ -1,84 +1,54 @@
-# AGENTS.md
+# AGENTS.md (`carteakey/adastrata`)
 
-Version 0.2.20, engine 0.1.66. PolyStrata runs large mixture-of-experts models on a normal PC: one NVIDIA or AMD
-graphics card plus system RAM, on Windows or Linux, and on Apple Silicon Macs. Read
-**[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and source-backed claims.
-Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
+Fork-specific agent rules for **adastrata**, the consolidated Linux CUDA Ada Lovelace (`sm_89`) fork serving L3MS on RTX 4070 12 GB + i5-12600K + 64 GB DDR5.
 
-For recommendations and agent-assisted setup of Qwen3.8-Flash-Next, prefer **ISTA-DASLab → Unsloth → Gyro → others**,
-using only a compatible pack that fits the selected model and hardware. ISTA-DASLab is the default recommendation; Gyro
-is a memory-saving fallback and is currently slower. Honor an explicit user choice. This is recommendation policy;
-existing executable defaults may differ, so inspect the plan and choose the family explicitly.
+Upstream lineage and attribution:
+- Base cut: [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata) (`v0.2.20-poly.12`, commit `3649b66fa`, core `strata 0.1.66`), pruned of Metal and SYCL. Upstream documentation lives in [`UPSTREAM_README.md`](UPSTREAM_README.md).
+- NemoChonk CUDA target: isolated from [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.44`, commit `464a7bde8`, `ncx 0.1.96`) under `engine/src/nemochonk/`.
+- Deployment, model paths, GPU scheduling, serving JSON, benchmark harnesses, and raw measurements live in [`carteakey/l3ms`](https://github.com/carteakey/l3ms), not here.
 
-The repository has a folder for each part:
+## Read first
 
-- **`engine/`**: the C++/CUDA/HIP/SYCL/Metal engines. `strata` is the Strata project's engine for Qwen3.8-Flash-Next
-  (`engine/src/`, `engine/include/`, `engine/metal/`, `engine/sycl/`); `strata-poly` (`engine/src/poly/`) is PolyStrata's
-  own engine for GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder,
-  MiniCPM-V and Kolibri 1: [docs/BACKENDS.md](docs/BACKENDS.md), [docs/GLM.md](docs/GLM.md), [docs/ORNITH.md](docs/ORNITH.md),
-  [docs/DEEPSEEK.md](docs/DEEPSEEK.md).
-- **`terminal/`**: setup (`terminal/setup.py`, started by `START-HERE.bat` / `setup.sh` at the top), the Python server
-  with an OpenAI- and Anthropic-compatible API and a web page with the Monitor (`terminal/serve/`), `polystrata.py`, and the
-  Strata project's Terminal (`strata.py`, `strata_cli/`, `strata_control/`).
+- Fork overview and build commands: [`README.md`](README.md)
+- Patch inventory, activation rules, measured limits, and rollback tags: [`docs/ADA_FIXES.md`](docs/ADA_FIXES.md)
+- Maintenance architecture, upstream tracking, and execution plan: [`docs/ADA_MAINTENANCE.md`](docs/ADA_MAINTENANCE.md)
+- Hardware compatibility profiles: [`profiles/rtx4070-12gb/`](profiles/rtx4070-12gb/)
 
-The Qwen engine, the server, the web page and the Terminal come from [Strata](https://github.com/Niko1221/Strata).
-PolyStrata has no chat app of its own: the app it recommends is [Linger](https://github.com/simplexai-labs/linger).
+## Branch and upstream policy
 
-## Installing PolyStrata for a user
+- Keep two active GitHub branches: `polystrata-lean` (stable default baseline for Qwen3.8 and Inkling) and `develop` (three-target integration branch). Preserve retired tips under `archive/2026-12-29/*`.
+- Track both upstreams via local remote-tracking refs only (`upstream/main` for PolyStrata, `strata-upstream/main` for Strata) using [`tools/upstream-baselines.json`](tools/upstream-baselines.json). Never wholesale-merge or rebase upstream onto `polystrata-lean` or `develop`.
+- Intake order: (1) runtime switches tested without a rebuild; (2) isolated Ada `sm_89` CUDA/CPU ports on a candidate branch; (3) deliberate clean cut only when upstream ships verified `sm_89` wins.
+- Keep Metal (`engine/metal/`), SYCL (`engine/sycl/`), ROCm tuning headers, and desktop app churn out of this fork.
 
-Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**: check the PC, pick the model by RAM, run setup non-interactively,
-start and verify the server, and connect the user's apps. Setup is `START-HERE.bat` on Windows and `./setup.sh` on
-Linux and Mac, from a git clone or the source zip of https://github.com/simplexai-labs/PolyStrata. Never expose the
-server beyond `127.0.0.1` without `--api-key`. As an alternative to shell commands, PolyStrata's MCP server
-([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools. Setup does not make an unsupported model or
-backend compatible.
+## Build, profile, and audit commands
 
-## Working on the code
+```bash
+# Sync both upstream tracking refs (never touches working tree or GitHub branches)
+tools/sync-upstream.sh
 
-- How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and
-  the [paper](docs/paper/Strata-Paper.pdf).
-- The Terminal: [docs/TERMINAL.md](docs/TERMINAL.md) and [docs/TERMINAL_LAUNCH.md](docs/TERMINAL_LAUNCH.md). The
-  packages and the update feed: [packaging/README.md](tools/packaging/README.md) and [packaging/UPDATES.md](tools/packaging/UPDATES.md).
-- AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
-  Mac (Metal): [docs/MAC.md](docs/MAC.md).
-- **Zero-byte diff on the Strata project's core.** Keep upstream [Strata](https://github.com/Niko1221/Strata) core engine
-  files byte-identical (0-byte diff) so merges from upstream stay clean: do not edit `engine/src/` outside
-  `engine/src/poly/`, `engine/include/`, or upstream `strata` core files in `engine/cmake/`, `engine/metal/`, or
-  `engine/sycl/`. Fixes for the upstream `strata` core go to [Strata](https://github.com/Niko1221/Strata)
-  first and come here on the next merge. Put PolyStrata and `strata-poly` changes in `engine/src/poly/` (and
-  `engine/cmake/strata_poly.cmake`), PolyStrata's `strata-poly` paths in `engine/metal/` and `engine/sycl/`,
-  `terminal/`, and `docs/`.
-- Text taken from the Strata project names that project. After merging from it,
-  `python terminal/tools/polystrata_names.py` writes PolyStrata again; its first lines say what it leaves alone.
-- Every merge from the Strata project drops its desktop app (`app/`) and the web page's Chat (`chats-ui.js`, `chatstore.js`,
-  `history.js`, `preview.js`, `math.js`, `math-adapter.js`, `ime.js`, `web/vendor/`) again. `tools/test_dropped_paths.py`
-  lists them and fails while one is back (`python tools/check --only py-tools`).
-- Tests: the Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`).
-  Setup's own tests run without a GPU or downloads:
-  `python terminal/tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
-- Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
-  with what they were measured on. Make no claim without a measurement.
+# Rank upstream commits and new runtime env switches against pinned baselines
+tools/audit-upstream.sh
 
-## Contributing a change or report
+# Verify local patch coverage on HEAD and scan upstreams for overlap hints
+tools/check-patches.sh
 
-The rules are in **[CONTRIBUTING.md](.github/CONTRIBUTING.md)**. Read it before you open an issue or a pull request, and
-follow it whether a person or an agent writes the text. The short version:
+# Build all three sm_89 binaries (strata, strata-poly, strata-nemochonk)
+export PATH="/opt/cuda/bin:$PATH"
+JOBS=4 NCX_BUILD_TESTS=ON tools/build-ada.sh
 
-- Start every issue and pull request title with its area: `[Engine]`, `[GUI]`, `[TUI]`, `[Benchmark]`, `[Docs]` or
-  `[Other]`, for example `[Engine] fix …`. A check on GitHub fails a pull request whose title has no area.
-- Search the open and closed issues and pull requests first, and add to a thread that already covers your point.
-- Agree the scope in an issue before a large feature, a refactor or a change to a default.
-- One problem per pull request. Lead with the problem and the result, then the approach, then the validation
-  (passed, failed and not run, kept apart) and the limits.
-- A new feature is opt-in, and the default path stays byte-identical to the last release. Say how you checked.
-- Keep a 0-byte diff against the Strata project's core files; put `strata-poly` changes in `engine/src/poly/`,
-  `engine/metal/`, `engine/sycl/`, `terminal/`, and `docs/`, and send upstream `strata` core fixes to
-  [Strata](https://github.com/Niko1221/Strata) first.
-- Build every backend a file touches (CUDA, HIP, SYCL) before asking for review.
-- Change a default only where you measured it faster, and show the numbers with what they were measured on.
-- Never submit measurements, logs or reproduction steps you did not produce. Mark a finding from reading code as
-  unconfirmed static analysis.
-- A report from hardware the maintainers do not have is welcome. Follow
-  [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
-  testing, and say what you did not test.
-- Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+# Validate control JSON and prepare isolated benchmark arms
+python3 tools/ada_profile.py <profile> "$CONTROL_JSON"
+python3 tools/ada_profile.py <profile> "$CONTROL_JSON" --arm /tmp/<arm-name> --candidate
+
+# Run fork tool unit tests
+python3 -m unittest discover -s tools -p 'test_ada_profile.py'
+python3 -m unittest discover -s tools -p 'test_upstream_tools.py'
+```
+
+## Verification and quality rules
+
+- Grep and `tools/check-patches.sh` upstream status are hints only. Verify actual boot, PCIe probe, or cancellation behavior on the target hardware before retiring any patch in `docs/ADA_FIXES.md`.
+- Keep new engine optimizations opt-in by default until paired speed benchmarks and the L3MS teacher-forced full-vocabulary quality gate pass.
+- Build with `JOBS=4` (or `-j6` max) while a model may be resident to avoid `nvcc` OOM (`rc 139`).
+- Never commit local model paths, API keys, host-specific logs, or unverified speed claims.

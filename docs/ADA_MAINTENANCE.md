@@ -17,8 +17,8 @@ Keep the two GitHub branches. Track both upstream projects locally in the integr
 
 | Source | Local tracking ref | Comparison baseline | Status |
 |---|---|---|---|
-| [PolyStrata](https://github.com/simplexai-labs/PolyStrata) | `upstream/main` | `3649b66fa` | Existing remote. Follow the lean cut, PolyStrata kernels and Inkling. |
-| [Strata](https://github.com/Niko1221/Strata) | `strata-upstream/main` | `464a7bde8` for ncx | Planned remote. Currently tracked in the separate ncx checkout. Review core changes and NemoChonk against their respective source revisions. |
+| [PolyStrata](https://github.com/simplexai-labs/PolyStrata) | `upstream/main` | `3649b66fa` | Active remote (`tools/upstream-baselines.json`). Follow the lean cut, PolyStrata kernels and Inkling. |
+| [Strata](https://github.com/Niko1221/Strata) | `strata-upstream/main` | `464a7bde8` for ncx | Active remote (`tools/upstream-baselines.json`). Review core changes and NemoChonk against their respective source revisions. |
 
 The two projects have different histories. Record the exact source commit for each component and the fetched tip used for each review. Compare Qwen3.8 against its PolyStrata cut first. Inspect original Strata changes separately for applicable ports. Do not apply the ncx baseline to every engine.
 
@@ -40,10 +40,10 @@ After qualification, create `main` from an accepted revision and make it the sta
 
 | Fork command | Status | Responsibility |
 |---|---|---|
-| `tools/sync-upstream.sh` | Planned | Fetch the two local tracking refs and report the exact revisions. Leave the working tree, deployment and GitHub branches untouched. |
-| `tools/audit-upstream.sh` | Planned | Compare each upstream with its pinned component baseline and rank relevant changes for review. |
+| [tools/sync-upstream.sh](../tools/sync-upstream.sh) | Available | Fetch the two local tracking refs and report exact revisions against [tools/upstream-baselines.json](../tools/upstream-baselines.json). Leave the working tree, deployment and GitHub branches untouched. |
+| [tools/audit-upstream.sh](../tools/audit-upstream.sh) | Available | Compare each upstream with its pinned component baseline, filter non-Ada noise, list new runtime env switches and rank relevant changes for review. |
 | [tools/build-ada.sh](../tools/build-ada.sh) | Available | Build the three sm_89 binaries with separate CMake configurations. |
-| `tools/check-patches.sh` | Planned | Check patch coverage and flag likely upstream replacements for manual verification. |
+| [tools/check-patches.sh](../tools/check-patches.sh) | Available | Verify local patch coverage on HEAD and flag likely upstream replacements for manual verification. |
 
 ## L3MS skills to update
 

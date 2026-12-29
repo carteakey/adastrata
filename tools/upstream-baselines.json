@@ -1,0 +1,36 @@
+{
+  "target_hardware": {
+    "name": "rtx4070-12gb",
+    "cuda_arch": "sm_89",
+    "vram_mib": 12288,
+    "platform": "linux-x86_64",
+    "cpu_isa": "avx2+avx-vnni (no avx-512)"
+  },
+  "upstreams": {
+    "polystrata": {
+      "remote": "upstream",
+      "url": "https://github.com/simplexai-labs/PolyStrata.git",
+      "branch": "main",
+      "ref": "upstream/main",
+      "baseline": "3649b66fa5ac447fc996ffabb2acd4f620c513a4",
+      "baseline_label": "PolyStrata v0.2.20-poly.12 (core strata 0.1.66)",
+      "components": [
+        "strata",
+        "strata-poly"
+      ],
+      "tag_pattern": "v0.2.20-poly*"
+    },
+    "strata": {
+      "remote": "strata-upstream",
+      "url": "https://github.com/Niko1221/Strata.git",
+      "branch": "main",
+      "ref": "strata-upstream/main",
+      "baseline": "464a7bde8c67caf98a65a971fa8bc9856720941c",
+      "baseline_label": "Strata v0.2.44 (ncx 0.1.96)",
+      "components": [
+        "strata-nemochonk"
+      ],
+      "tag_pattern": "v0.*"
+    }
+  }
+}
