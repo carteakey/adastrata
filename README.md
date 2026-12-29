@@ -7,6 +7,8 @@ folding in (see [Consolidation](#consolidation)).
 
 The develop branch builds three engines. Each model keeps its own deployment and rollback path.
 
+See the [fix inventory](docs/ADA_FIXES.md) for each patch, when it applies, the measured results and rollback instructions.
+
 | binary | engine | model | role in L3MS |
 | :--- | :--- | :--- | :--- |
 | `build/strata` | `strata 0.1.66` | Qwen3.8-Flash-Next (Unsloth `UD-IQ2_XS` + external `Q8_0` PLE on NVMe) | `qwen38-flash-next-plat` (+ `-vision`, `-abliterated`, `-abliterated-vision`) |
@@ -98,22 +100,9 @@ the same-GGUF llama.cpp MTP parity row and the teacher-forced top-1 / KLD gate a
 - `CMAKE_CUDA_ARCHITECTURES=89` for the lean cut, `STRATA_BUILD_TESTS=OFF`.
 - Binaries: `build/strata` 78 MB, `build/strata-poly` 79 MB.
 
-### 2. Carry-forward patches (everything else is upstream)
+### 2. Engine fixes
 
-- **`141a54a2` external `Q8_0` PLE shard + PCIe ASPM warmup.** The shard half lets a table-only GGUF
-  (`per_layer_token_embd.weight` alone) through `GgufModel::validate_split()` and the native dense loader
-  (`served_names`, `weight_bytes_for`, `load`) so the 54.4 GB `Q8_0` PLE table can live on NVMe via mmap.
-  The warmup half sends 4 copies before timing in `probe_pcie_h2d_gbps()`: a single warmup copy can leave
-  all four timed bursts straddling the Gen1 to Gen4 ASPM transition and clamp `pcie_frac`, which measured
-  -15 t/s.
-  *Both halves are still required. Upstream Strata `0.2.21+` gained `--ple-gguf` and a content-based
-  `ple_gguf_table_only()` helper, but that helper is only consulted on the PLE load path, not in split
-  validation: on a clean `v0.2.32` tree the engine still stops with `... does not declare itself shard 3 of
-  3 of this model (split.count / split.no / split.tensors.count)`.*
-- **`67048a33` `STRATA_FORCE_BLOCK_DRAFT=1`.** PolyStrata gates `block_guess_` behind `all_cached()`, so the
-  DFlash 2 drafter never fires on a 12 GB card where only ~2,567 of 3,072 experts are resident. This switch
-  enables it for partial-expert cards. Served as `=1` on `inkling-2-mini`.
-- **`be488820` prune + re-slice** onto PolyStrata `main`, the commit this branch is cut at.
+The [fix inventory](docs/ADA_FIXES.md) covers the original lean patches, the separate PCIe probes in all three engines, the NemoChonk CUDA import, optional switches and control package dependencies.
 
 ### 3. Not carried
 

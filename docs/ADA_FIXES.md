@@ -1,0 +1,78 @@
+# What adastrata fixes on the RTX 4070
+
+Audited 2026-12-29 on Linux, RTX 4070 12 GB (sm_89), i5-12600K and 64 GB DDR5. This inventory covers fork changes since PolyStrata [`3649b66fa`](https://github.com/carteakey/adastrata/commit/3649b66fa5ac447fc996ffabb2acd4f620c513a4) and the selected NemoChonk ports since Strata v0.2.44 [`464a7bde8`](https://github.com/carteakey/adastrata/commit/464a7bde8c67caf98a65a971fa8bc9856720941c). It excludes fixes already in those upstream releases.
+
+| Source | What you get |
+|---|---|
+| `polystrata-lean` at [`d0dfb7d29`](https://github.com/carteakey/adastrata/commit/d0dfb7d299c7f0b5db4d3fd9f1ce3e461b51c43b) | Default branch. Qwen3.8 and Inkling with the original lean patches. |
+| `develop` at [`51453507a`](https://github.com/carteakey/adastrata/commit/51453507ae707c8dff919f145b10c39aa03a2f18) | Both lean engines, the separate NemoChonk engine, and a retry for Inkling's PCIe probe. The last engine change is [`bff707d4d`](https://github.com/carteakey/adastrata/commit/bff707d4d3b20f7b2a659f0b4e8c154c2a53688f). |
+| [Archive tags](#rollback-and-archives) | Reproducible older builds and experiments. The daily NemoChonk control and binary still come from the archived vision line. |
+
+Building develop does not switch the serving stack. The integration tests used the existing Python controls. Qwen4 and Glimmer still use external packages.
+
+## Qwen3.8 and Inkling on both branches
+
+| Change | When it applies | How to check it |
+|---|---|---|
+| External Q8_0 PLE shard [`141a54a29`](https://github.com/carteakey/adastrata/commit/141a54a292d04a7cbac53585add42760d5c38213) | Qwen3.8 can memory-map its 54.4 GB embedding table from NVMe. [Split validation](../engine/include/strata/artifact/gguf_reader.hpp) recognizes a shard containing only `per_layer_token_embd.weight`. The [native loader](../engine/src/core/native_dense.cpp) handles it separately. Ordinary model shards still require matching split metadata. | Load the native model with `--ple-gguf`. Check the startup log for the separate PLE file. Keep mmap enabled and avoid locking the table into RAM. |
+| PCIe warmup [`141a54a29`](https://github.com/carteakey/adastrata/commit/141a54a292d04a7cbac53585add42760d5c38213) | The [Strata bandwidth probe](../engine/src/program/generate.cpp) sends four warmup copies before timing. A cold link can otherwise make automatic tuning underestimate bandwidth. | Check the probe line when using automatic selection. The tested Qwen3.8 profile sets an explicit PCIe fraction and did not report this probe. |
+| Block drafting with partial expert residency [`67048a33f`](https://github.com/carteakey/adastrata/commit/67048a33f6f029ddf43b032d5d7f260e64f318f9) | With `STRATA_FORCE_BLOCK_DRAFT=1`, [PolyStrata](../engine/src/poly/engine.hpp) can use block guesses when some experts reside in host RAM. A compatible drafter is still required. | Check that DFlash 2 is active for Inkling. Unset the switch to restore the upstream eligibility check. Keep `STRATA_POLY_ASYNC_RETURN=0` for the tested Inkling profile. |
+| Lean build [`be488820f`](https://github.com/carteakey/adastrata/commit/be488820fd867a2ae353095818b1c804f6f08ff0) | Removes Metal, SYCL and unused platform setup paths from this cut. | Inspect the device code with `cuobjdump --list-elf`. All three tested binaries contained only sm_89. |
+
+**Refresh check for external PLE.** A build can accept `--ple-gguf` and still reject the extra shard before loading it. The clean Strata v0.2.32 trial failed split validation on shard 3 of 3. Test an actual load before retiring either half of the patch. The earlier 4070 tests also recorded a drop of about 15 tokens/s when an idle link lowered the automatic PCIe fraction.
+
+## Inkling on develop
+
+[PolyStrata's expert swap limit](../engine/src/poly/engine.cpp) depends on measured host-to-device bandwidth. Two unpatched starts reported 3.4 GB/s and chose 9 swaps even though the link had reached about 25 GB/s before launch. A warm start chose 64. The initial check alone cannot predict what the engine sees later.
+
+[`bff707d4d`](https://github.com/carteakey/adastrata/commit/bff707d4d3b20f7b2a659f0b4e8c154c2a53688f) keeps the original four transfers. If the best timed copy stays below 20 GB/s, the probe retries for up to 1.5 seconds. It uses the actual peak even on a persistently slow host. This runs when automatic swap selection probes a partially cached model with stack trimming enabled and expert updates allowed. It is independent of the Qwen3.8 warmup.
+
+| Isolated probe after six idle seconds | Original | With retry |
+|---|---:|---:|
+| First pair | 3.34 GB/s | 24.80 GB/s in 274 ms |
+| Second pair | 3.35 GB/s | 24.36 GB/s in 170 ms |
+
+Both patched probes initially measured 3.3 GB/s. This confirms recovery from a cold link. The separate model runs measured 124.15 tokens/s on the patch and 124.52 on the valid live control. The other control failed the link check. The test establishes no steady decode speedup.
+
+## NemoChonk on develop
+
+[`423cf3cf5`](https://github.com/carteakey/adastrata/commit/423cf3cf50af96f801cd21ad18833c2a8b3af0cf) imports the CUDA engine from [`3f4f6c064`](https://github.com/carteakey/adastrata/commit/3f4f6c0646f56ebc2471355a9664f97252bed416) into a [separate build](../engine/src/nemochonk/CMakeLists.txt). The source commits below belong to the archived ncx history. Their code came over in that import. The later image patch is a separate commit so it can be reverted independently.
+
+| Source | What changed | Scope |
+|---|---|---|
+| [`6579148ab`](https://github.com/carteakey/adastrata/commit/6579148ab5b3f78cc6e192a69d6ed2c33b924022) | [CPU IQ experts](../engine/src/nemochonk/ncx/ncx_cpu_expert_iq_avx2.cpp) use AVX-VNNI where available and reuse Q8_K preparation. | CPU path with compiler and runtime dispatch. The IQ self-test passed with one and eight threads. |
+| [`719f18b87`](https://github.com/carteakey/adastrata/commit/719f18b87ad7171cf5c6a04dc56fd0fcfcb7b0ab) and [`b861794ce`](https://github.com/carteakey/adastrata/commit/b861794ce5e9ff8f5d951c7dc4911d530bc04a4b) | [GPU IQ experts](../engine/src/nemochonk/ncx/ncx_iq_experts.cuh) skip zero-input lanes in W2 and unroll W1 accumulator access to avoid dynamic indexing. | Kernel changes. Their individual speed contributions were not measured in the integration run. |
+| [`f8c7d5c8a`](https://github.com/carteakey/adastrata/commit/f8c7d5c8ae429b7ca34c00c2cbc3fcd9843b817f) | The [ncx link probe](../engine/src/nemochonk/ncx/ncx_main.cu) retries during PCIe wakeup before deciding whether to use CPU experts. | Uses the architecture's CPU offload cutoff and a 1.5 second retry budget. It has its own policy, separate from Inkling's 20 GB/s threshold. |
+| [`3f4f6c064`](https://github.com/carteakey/adastrata/commit/3f4f6c0646f56ebc2471355a9664f97252bed416) | [Vision serving](../engine/src/nemochonk/ncx/ncx_serve.inc) can borrow GPU memory, cache image embeddings, use fast image prefill and keep DMTP-5 drafting on image turns. It clears image state if the KV cache cannot grow. | `NCX_VISION_BORROW=0`, `NCX_IMG_CACHE_MIB=0` and `NCX_IMG_PP=0` independently disable borrowing, caching and fast image prefill. |
+| [`d65c59f33`](https://github.com/carteakey/adastrata/commit/d65c59f33e5fc80897f52490a490fc40d3ffc171) from [`5a3b8b8c8`](https://github.com/carteakey/adastrata/commit/5a3b8b8c850b10e4cdcb0ed6721fdb2a77a640c0) | Checks STOP between images, cleans up prefill state and restores the image cursor if a batch is interrupted. | Cancellation handling is active. Image super-batching requires `NCX_IMG_SUPER=1`, enabled `NCX_IMG_PP` and `NCX_SERVE_SUPER`, and a prefill longer than the chunk limit. It stayed off in the integration tests. |
+
+**Required control package.** The tool-result image marker fix [`dc2dbe2d1`](https://github.com/carteakey/adastrata/commit/dc2dbe2d1e460ab3f66fc36e41db544b6c3e411f) changes the Python dialect and chat template. It lives in the archived `ncx-0244` control package. The CUDA import does not include those files. Keep the matching control, template and tokenizer with the engine.
+
+## Build and profile safeguards
+
+- [`bd6a31c8d`](https://github.com/carteakey/adastrata/commit/bd6a31c8d807136974da9f59ae489ef070090695) adds [one build command](../tools/build-ada.sh) with separate CMake configurations. The [compatibility files](../engine/src/nemochonk/compat) isolate newer ncx dependencies from the lean engines.
+- [`1333c7de6`](https://github.com/carteakey/adastrata/commit/1333c7de65bf6b1adbb1a8ac1f6523847844c900) adds [five profile rules](../profiles/rtx4070-12gb) and a [checker](../tools/ada_profile.py). It validates selected fields, prepares separate logs and copies writable expert profiles for comparisons. It rejects candidate swaps for external packages. The hardware JSON describes the target. It does not detect a GPU.
+- The NemoChonk `memory` experiment sets `NCX_TMAX=512` and `NCX_SCRATCH_MAX=64` only when explicitly requested. Its separate sampled test improved from 72.60 to 74.56 tokens/s. It did not improve long-prompt latency. Leave it off when comparing engine builds.
+- The Qwen4 rule rejects `--pcie-frac`, `STRATA_NV8211=1` and `STRATA_PCIE_FAST_LINK=1`. These are compatibility checks for the external package.
+
+## What passed and what remains open
+
+The L3MS integration report at local commit `99e0f97` is under `logs/results/adastrata-integration-20261229/`. The memory trial is under `logs/results/nemo-4070-20261229/`. These reports describe the tested 4070 installation.
+
+- **Qwen3.8** recalled the key at 19,803 tokens. The candidate averaged 71.96 tokens/s. Live controls ranged from 57.65 to 73.14, so speed remains inconclusive.
+- **Inkling** recalled the key at 20,697 tokens. The isolated GPU probe verified the retry. Simulated tests covered a warm link, delayed wakeup, timeout and transfer failure.
+- **NemoChonk** averaged 78.66 tokens/s between controls at 78.81 and 78.58. All 14 response hashes matched. The GPU encoder returned finite values for 1,196 image tokens. Both STOP tests used CPU vision, and each follow-up reproduced the eight reference tokens. GPU cancellation still needs its own check.
+- **Quality** matched the served NemoChonk top token at all 4,094 scored positions and the recorded top-64 log probabilities. Full-vocabulary divergence, individual ablations and per-model release checks remain open. Keep the current serving binaries until each candidate qualifies.
+
+## Rollback and archives
+
+Use the [archive instructions](../README.md#archived-branches) to recover a tag in a separate worktree. Restore the previous executable, Python control and serving JSON together. Preserve the original expert profile.
+
+| Tag suffix under `archive/2026-12-29/` | What it preserves |
+|---|---|
+| `ncx-0244`, `ncx-0242-topk`, `ncx` | Daily vision build, exact text fallback and older vision line |
+| `ncx-0244-11861`, `bench-ncx-11742` | Source of the image patch and the separate two-slot experiment. The latter lost prefix reuse and stayed out of develop. |
+| `nemochonk-engine`, `local/nc-iq3s-fast-cpu`, `local/nc-mxfp4-cand` | Earlier engine import, CPU IQ work and MXFP4 experiments |
+| `local/poly16-force-block-draft`, `local/v0.1.30-thp`, `local/v0.2.32-external-ple` | Earlier drafting, huge-page and external PLE ports |
+
+When refreshing an engine, compare its source against the relevant row. Verify the behavior before dropping a patch. Record the replacement commit, activation settings and test result here.
