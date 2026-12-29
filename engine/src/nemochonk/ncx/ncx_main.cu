@@ -5866,8 +5866,11 @@ int main(int argc, char** argv) {
                 kv_arg = parsed;
                 kv_arg_set = true;
                 ++i;
+            } else if (cmd == "info") {
+                info_kv = true;  // --info FILE --kv dumps the pack manifest
             } else {
-                info_kv = true;
+                std::fprintf(stderr, "[ncx] --kv requires bf16, q8_0 or q4_0\n");
+                return 2;
             }
         }
         else if (a == "--gpus") gpus_arg = std::atoi(nx().c_str());
@@ -6686,8 +6689,12 @@ int main(int argc, char** argv) {
                     if (ffull) {
                         for (int r = 0; r < m; ++r) {
                             const int gi = o + r0 + r;
-                            if (gi >= full_start && gi < full_end)
-                                std::fwrite(host.data() + (size_t)r * VOCAB, 4, (size_t)VOCAB, ffull);
+                            if (gi >= full_start && gi < full_end &&
+                                std::fwrite(host.data() + (size_t)r * VOCAB, sizeof(float), VOCAB, ffull) != VOCAB) {
+                                std::fprintf(stderr, "[golden] cannot write full logits for %s at row %d\n", id.c_str(), gi);
+                                std::fclose(ffull);
+                                return 1;
+                            }
                         }
                     }
                     std::vector<std::thread> th;
@@ -6704,7 +6711,10 @@ int main(int argc, char** argv) {
                     for (auto& x : th) x.join();
                 }
             }
-            if (ffull) std::fclose(ffull);
+            if (ffull && std::fclose(ffull) != 0) {
+                std::fprintf(stderr, "[golden] cannot finish full logits for %s\n", id.c_str());
+                return 1;
+            }
             std::string fn = out + "/" + id + ".bin";
             FILE* fo = std::fopen(fn.c_str(), "wb");
             std::fwrite(&n, 4, 1, fo);
