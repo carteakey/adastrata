@@ -4353,8 +4353,13 @@ double Engine::probe_h2d_gbps() {
     }
     std::memset(h, 0, kProbeBytes);
     double best_gbps = 0.0;
-    // 1 warmup + 3 timed H2D bursts, take peak burst bandwidth (matches Basalt 6add595e).
-    for (int it = 0; it < 4; ++it) {
+    // A cold 4070 can stay at PCIe Gen1 through all three timed bursts.
+    // Keep the link busy while it wakes, but retain the measured peak on slower hosts.
+    const auto deadline = Clock::now() + std::chrono::milliseconds(1500);
+    for (int it = 0; it < 4 || (best_gbps < 20.0 && Clock::now() < deadline); ++it) {
+        if (it == 4) {
+            std::fprintf(stderr, "strata-poly: cold H2D estimate %.1f GB/s, retrying up to 1500 ms\n", best_gbps);
+        }
         const Clock::time_point t0 = Clock::now();
         if (cudaMemcpyAsync(d, h, kProbeBytes, cudaMemcpyHostToDevice, cs(st_)) != cudaSuccess ||
             cudaStreamSynchronize(cs(st_)) != cudaSuccess) {
